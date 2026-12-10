@@ -22,6 +22,7 @@ export const postTypeDefs = /* GraphQL */ `
   type PostAuthor {
     id: ID!
     name: String!
+    username: String
     email: String
     image: String
     role: String
@@ -122,6 +123,8 @@ export const postTypeDefs = /* GraphQL */ `
     status: String
     audience: PostAudience
     caption: String
+    mentionedUsers: [PostAuthor!]!
+    taggedUsers: [PostAuthor!]!
     title: String
     image: String
     images: [String!]
@@ -186,6 +189,8 @@ export const postTypeDefs = /* GraphQL */ `
     postType: PostType
     audience: PostAudience
     caption: String
+    mentionedUserIds: [ID!]
+    taggedUserIds: [ID!]
     title: String
     image: String
     images: [String!]
@@ -201,6 +206,8 @@ export const postTypeDefs = /* GraphQL */ `
 
   input UpdatePostInput {
     caption: String
+    mentionedUserIds: [ID!]
+    taggedUserIds: [ID!]
     title: String
     audience: PostAudience
     image: String
@@ -241,7 +248,7 @@ export const postTypeDefs = /* GraphQL */ `
     toggleCommentLike(commentId: ID!): LikeResult!
     toggleCommentsDisabled(postId: ID!): Post!
     createComment(postId: ID!, content: String!, parentId: ID, mentionedUserIds: [ID!]): PostComment!
-    updateComment(id: ID!, content: String!): PostComment!
+    updateComment(id: ID!, content: String!, mentionedUserIds: [ID!]): PostComment!
     deleteComment(id: ID!): Boolean!
     votePoll(pollId: ID!, optionId: ID!): Poll!
     togglePollStatus(pollId: ID!): Poll!

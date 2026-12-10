@@ -1,3 +1,5 @@
+import type { Prisma } from '@prisma/client';
+import { visiblePosts } from '../posts/post-visibility.js';
 import prisma from '../../lib/prisma.js';
 import { emitToUser } from '../../realtime/socket.js';
 
@@ -72,7 +74,9 @@ export const serializeNotification = (item: any) => {
     type: item.type,
     title: item.title || undefined,
     message: item.message,
-    link: item.link || undefined,
+    link: item.commentId && item.postId
+      ? `/post/${item.postId}?comment=${item.commentId}`
+      : item.link || undefined,
     iconType: item.iconType || 'SYSTEM',
     actionable: Boolean(item.actionable),
     actionStatus: item.actionStatus || undefined,
@@ -113,6 +117,7 @@ const createAndEmit = async (params: {
   type: NotificationKind;
   message: string;
   title?: string;
+  aggregateKey?: string;
   link?: string;
   iconType: string;
   actionable?: boolean;
@@ -129,11 +134,18 @@ const createAndEmit = async (params: {
   if (!(await isEligibleUser(recipientId))) return null;
   if (actorId && (await isBlockedBetween(recipientId, actorId))) return null;
 
-  const created = await db.notification.create({
+  if (params.postId && !await prisma.post.findFirst({
+    where: { id: params.postId, ...visiblePosts(recipientId) },
+    select: { id: true },
+  })) return null;
+
+  const [created] = await prisma.notification.createManyAndReturn({
+    skipDuplicates: Boolean(params.aggregateKey),
     data: {
       recipientId,
       actorId: actorId || null,
       type: params.type,
+      aggregateKey: params.aggregateKey,
       title: params.title || null,
       message: params.message,
       link: params.link || null,
@@ -145,10 +157,11 @@ const createAndEmit = async (params: {
       groupId: params.groupId || null,
       invitationId: params.invitationId || null,
       friendshipRequestId: params.friendshipRequestId || null,
-      metadata: params.metadata || undefined,
+      metadata: params.metadata as Prisma.InputJsonObject | undefined,
     },
     include: notificationInclude,
   });
+  if (!created) return null;
 
   const serialized = serializeNotification(created);
   emitToUser(recipientId, 'notification:new', serialized);
@@ -156,34 +169,27 @@ const createAndEmit = async (params: {
 };
 
 const listForUser = async (userId: string, limit = 40) => {
-  const blocks = await prisma.userBlock.findMany({
-    where: {
-      OR: [{ blockerId: userId }, { blockedId: userId }],
-    },
-    select: { blockerId: true, blockedId: true },
-  });
-  const blockedIds = new Set<string>();
-  for (const b of blocks) {
-    blockedIds.add(b.blockerId === userId ? b.blockedId : b.blockerId);
-  }
-
-  const rows = await db.notification.findMany({
+  const rows = await prisma.notification.findMany({
     where: {
       recipientId: userId,
       dismissedAt: null,
+      AND: [
+        { OR: [{ postId: null }, { post: visiblePosts(userId) }] },
+        { OR: [{ actorId: null }, { actor: {
+          isBanned: false,
+          deletedAt: null,
+          status: 'ACTIVE',
+          blocksIssued: { none: { blockedId: userId } },
+          blocksReceived: { none: { blockerId: userId } },
+        } }] },
+      ],
     },
-    orderBy: { createdAt: 'desc' },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     take: Math.min(100, Math.max(1, limit)),
     include: notificationInclude,
   });
 
-  return rows
-    .filter((row: any) => {
-      if (row.actorId && blockedIds.has(row.actorId)) return false;
-      if (row.actor && (row.actor.isBanned || row.actor.deletedAt)) return false;
-      return true;
-    })
-    .map(serializeNotification);
+  return rows.map(serializeNotification);
 };
 
 const markRead = async (userId: string, ids?: string[], all = false) => {
@@ -545,52 +551,44 @@ const notifyPostLike = async (actorId: string, postId: string) => {
   return serialized;
 };
 
-const handlePostUnlike = async (actorId: string, postId: string) => {
-  const post = await prisma.post.findUnique({
-    where: { id: postId },
-    select: { authorId: true },
-  });
-  if (!post) return;
-
-  const existing = await db.notification.findUnique({
-    where: {
-      recipientId_aggregateKey: {
-        recipientId: post.authorId,
-        aggregateKey: `POST_LIKE:${postId}`,
-      },
-    },
+const removeLikeActor = async (
+  kind: 'post' | 'comment',
+  targetId: string,
+  recipientId: string,
+  actorId: string,
+) => {
+  const aggregateKey = `${kind.toUpperCase()}_LIKE:${targetId}`;
+  const existing = await prisma.notification.findUnique({
+    where: { recipientId_aggregateKey: { recipientId, aggregateKey } },
   });
   if (!existing) return;
 
-  await db.notificationActor.deleteMany({
-    where: { notificationId: existing.id, actorId },
-  });
-
-  const remaining = await db.notificationActor.findMany({
+  await prisma.notificationActor.deleteMany({ where: { notificationId: existing.id, actorId } });
+  const remaining = await prisma.notificationActor.findMany({
     where: { notificationId: existing.id },
     orderBy: { actedAt: 'desc' },
-    take: 1,
   });
-  const count = await db.notificationActor.count({
-    where: { notificationId: existing.id },
-  });
-
-  if (count === 0 || remaining.length === 0) {
-    await db.notification.delete({ where: { id: existing.id } });
-    emitToUser(post.authorId, 'notification:dismissed', { id: existing.id });
+  if (!remaining.length) {
+    await prisma.notification.delete({ where: { id: existing.id } });
+    emitToUser(recipientId, 'notification:dismissed', { id: existing.id });
     return;
   }
 
-  const updated = await db.notification.update({
+  const updated = await prisma.notification.update({
     where: { id: existing.id },
     data: {
       actorId: remaining[0].actorId,
-      actorCount: count,
-      message: buildAggregatedLikeMessage('post', count),
+      actorCount: remaining.length,
+      message: buildAggregatedLikeMessage(kind, remaining.length),
     },
     include: notificationInclude,
   });
-  emitToUser(post.authorId, 'notification:updated', serializeNotification(updated));
+  emitToUser(recipientId, 'notification:updated', serializeNotification(updated));
+};
+
+const handlePostUnlike = async (actorId: string, postId: string) => {
+  const post = await prisma.post.findUnique({ where: { id: postId }, select: { authorId: true } });
+  if (post) await removeLikeActor('post', postId, post.authorId, actorId);
 };
 
 const notifyCommentLike = async (actorId: string, commentId: string) => {
@@ -601,6 +599,10 @@ const notifyCommentLike = async (actorId: string, commentId: string) => {
   if (!comment || comment.userId === actorId) return null;
   if (!(await isEligibleUser(comment.userId))) return null;
   if (await isBlockedBetween(comment.userId, actorId)) return null;
+  if (!await prisma.post.findFirst({
+    where: { id: comment.postId, ...visiblePosts(comment.userId) },
+    select: { id: true },
+  })) return null;
 
   const aggregateKey = `COMMENT_LIKE:${comment.id}`;
   const existing = await db.notification.findUnique({
@@ -663,39 +665,107 @@ const notifyCommentLike = async (actorId: string, commentId: string) => {
   return serialized;
 };
 
+const findMentionableUsers = (ids: string[], authorId: string) => prisma.user.findMany({
+  where: {
+    id: { in: [...new Set(ids.filter((id) => typeof id === 'string' && id !== authorId))].slice(0, 25) },
+    status: 'ACTIVE',
+    isBanned: false,
+    deletedAt: null,
+    blocksIssued: { none: { blockedId: authorId } },
+    blocksReceived: { none: { blockerId: authorId } },
+  },
+  select: { id: true, name: true },
+});
+
 const resolveMentionedUserIdsFromContent = async (
   content: string,
   explicitIds: string[] = [],
-  authorId: string
+  authorId: string,
 ): Promise<string[]> => {
   const result = new Set<string>();
-  const cleanExplicit = explicitIds.filter((id) => Boolean(id) && id !== authorId);
-
-  if (cleanExplicit.length > 0) {
-    const valid = await prisma.user.findMany({
-      where: { id: { in: cleanExplicit }, isBanned: false, deletedAt: null },
-      select: { id: true },
-    });
-    for (const u of valid) result.add(u.id);
-  }
-
-  // Fallback: match @username tokens (e.g. @chef_rahim) from database profiles
-  const handleMatches = Array.from(content.matchAll(/(?:^|\s)@([a-zA-Z0-9._-]{2,40})/g)).map(
-    (m) => m[1]
-  );
-  if (handleMatches.length > 0) {
-    const profileUsers = await prisma.userProfile.findMany({
-      where: {
-        username: { in: handleMatches, mode: 'insensitive' },
-      },
-      select: { userId: true },
-    });
-    for (const p of profileUsers) {
-      if (p.userId !== authorId) result.add(p.userId);
+  const text = content.toLowerCase();
+  for (const user of await findMentionableUsers(explicitIds, authorId)) {
+    const marker = `@${user.name.toLowerCase()}`;
+    let index = text.indexOf(marker);
+    while (index !== -1) {
+      const left = text[index - 1] || ' ';
+      const right = text[index + marker.length] || ' ';
+      if (!/[\p{L}\p{N}_@]/u.test(left) && !/[\p{L}\p{N}_@]/u.test(right)) {
+        result.add(user.id);
+        break;
+      }
+      index = text.indexOf(marker, index + marker.length);
     }
   }
 
-  return Array.from(result);
+  const handles = [...text.matchAll(/(?:^|[^\p{L}\p{N}_@])@([a-z0-9._-]{2,40})(?![a-z0-9_-])/gu)]
+    .map((match) => match[1].replace(/[.]+$/, ''));
+  if (handles.length) {
+    const profiles = await prisma.userProfile.findMany({
+      where: { username: { in: handles.slice(0, 25), mode: 'insensitive' } },
+      select: { userId: true },
+    });
+    for (const user of await findMentionableUsers(profiles.map((profile) => profile.userId), authorId)) {
+      result.add(user.id);
+    }
+  }
+
+  return [...result].slice(0, 25);
+};
+
+const resolveTaggedUserIds = async (ids: string[], authorId: string) =>
+  (await findMentionableUsers(ids, authorId)).map((user) => user.id);
+
+const notifyPostMentions = async (
+  post: { id: string; authorId: string; groupId: string | null; mentionedUserIds: string[]; taggedUserIds: string[] },
+  previousIds: string[] = [],
+  actorId = post.authorId,
+) => {
+  const previous = new Set(previousIds);
+  const tagged = new Set(post.taggedUserIds);
+  const recipients = [...new Set([...post.mentionedUserIds, ...tagged])]
+    .filter((recipientId) => !previous.has(recipientId));
+  if (!recipients.length) return;
+
+  const group = post.groupId
+    ? await prisma.group.findUnique({ where: { id: post.groupId }, select: { name: true } })
+    : null;
+  const source = group ? `a post in ${group.name}` : 'a post';
+
+  for (const recipientId of recipients) {
+    await createAndEmit({
+      recipientId,
+      actorId,
+      type: 'MENTION',
+      aggregateKey: `POST_MENTION:${post.id}`,
+      message: `${tagged.has(recipientId) ? 'tagged' : 'mentioned'} you in ${source}.`,
+      link: `/post/${post.id}`,
+      iconType: 'MENTION',
+      postId: post.id,
+    });
+  }
+};
+
+const notifyNewCommentMentions = async (
+  comment: { id: string; postId: string; userId: string; content: string; mentionedUserIds: string[] },
+  previousIds: string[],
+) => {
+  const previous = new Set(previousIds);
+  for (const recipientId of comment.mentionedUserIds) {
+    if (previous.has(recipientId)) continue;
+    const preview = snippet(comment.content);
+    await createAndEmit({
+      recipientId,
+      actorId: comment.userId,
+      type: 'MENTION',
+      aggregateKey: `COMMENT_MENTION:${comment.id}`,
+      message: preview ? `mentioned you in a comment: "${preview}"` : 'mentioned you in a comment.',
+      link: `/post/${comment.postId}`,
+      iconType: 'MENTION',
+      postId: comment.postId,
+      commentId: comment.id,
+    });
+  }
 };
 
 const notifyCommentAndMentions = async (params: {
@@ -754,6 +824,7 @@ const notifyCommentAndMentions = async (params: {
       recipientId: mentionedId,
       actorId,
       type: 'MENTION',
+      aggregateKey: `COMMENT_MENTION:${commentId}`,
       message: textPreview
         ? `mentioned you in a comment: "${textPreview}"`
         : 'mentioned you in a comment.',
@@ -795,9 +866,13 @@ export const NotificationService = {
   notifyGroupJoinApproved,
   notifyPostLike,
   handlePostUnlike,
+  removeLikeActor,
   notifyCommentLike,
   notifyCommentAndMentions,
   resolveMentionedUserIdsFromContent,
+  resolveTaggedUserIds,
+  notifyPostMentions,
+  notifyNewCommentMentions,
   serializeNotification,
 };
 

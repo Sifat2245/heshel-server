@@ -135,6 +135,7 @@ const getUserProfile = async (targetUserIdOrSlug: string, currentUserId?: string
     id: user.id,
     name: user.name,
     email: isMe || canSeeContact ? user.email : '',
+    emailVerified: isMe ? user.emailVerified : undefined,
     username: profile?.username || user.email.split('@')[0],
     image: user.image,
     coverImage: user.coverImage,

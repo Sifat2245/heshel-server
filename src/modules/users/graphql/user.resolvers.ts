@@ -3,6 +3,12 @@ import { UserService } from '../user.service.js';
 
 export const userResolvers = {
   Query: {
+    viewerSession: (_parent: unknown, _args: unknown, context: GraphQLContext) => {
+      if (!context.currentUser || !context.session) return null;
+      const { id, userId, token, expiresAt } = context.session;
+      return { id, userId, token, expiresAt: expiresAt.toISOString() };
+    },
+
     me: async (_parent: unknown, _args: unknown, context: GraphQLContext) => {
       if (!context.currentUser) return null;
       try {

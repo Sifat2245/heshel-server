@@ -1,3 +1,5 @@
+import type { Prisma } from '@prisma/client';
+import { groupPostAccess, visiblePosts } from './post-visibility.js';
 import prisma from '../../lib/prisma.js';
 import { paginationUtils } from '../../shared/pagination/pagination.js';
 import { FriendsService } from '../friends/friends.service.js';
@@ -68,6 +70,23 @@ const attachAuthorGroupRoles = async <
         : post.group,
     };
   });
+};
+
+const filterOriginalPosts = async <T extends { originalPost?: { id: string } | null }>(
+  posts: T[],
+  viewerId?: string,
+) => {
+  const ids = posts.flatMap((post) => post.originalPost ? [post.originalPost.id] : []);
+  if (!ids.length) return posts;
+
+  const visible = await prisma.post.findMany({
+    where: { id: { in: ids }, ...visiblePosts(viewerId) },
+    select: { id: true },
+  });
+  const visibleIds = new Set(visible.map((post) => post.id));
+  return posts.map((post) => post.originalPost && !visibleIds.has(post.originalPost.id)
+    ? { ...post, originalPost: null }
+    : post);
 };
 
 interface GetFeedParams extends Record<string, unknown> {
@@ -192,6 +211,8 @@ const getFeed = async (query: GetFeedParams, currentUserId?: string) => {
     where.audience = 'PUBLIC';
   }
 
+  where.AND = [...(where.AND || []), groupPostAccess(currentUserId)];
+
   const [posts, total] = await Promise.all([
     prisma.post.findMany({
       where,
@@ -262,7 +283,7 @@ const getFeed = async (query: GetFeedParams, currentUserId?: string) => {
     prisma.post.count({ where }),
   ]);
 
-  const formattedPosts = posts.map((post: any) => ({
+  const formattedPosts = (await filterOriginalPosts(posts, currentUserId)).map((post: any) => ({
     ...post,
     likeCount: post._count.likes,
     commentCount: post._count.comments,
@@ -276,8 +297,8 @@ const getFeed = async (query: GetFeedParams, currentUserId?: string) => {
 };
 
 const getPostById = async (id: string, currentUserId?: string) => {
-  const post = await prisma.post.findUnique({
-    where: { id },
+  const post = await prisma.post.findFirst({
+    where: { id, ...visiblePosts(currentUserId, true) },
     include: {
       author: {
         select: {
@@ -390,69 +411,10 @@ const getPostById = async (id: string, currentUserId?: string) => {
     throw new Error('Post not found');
   }
 
-  // Group privacy and pending-approval access control
-  if (post.groupId) {
-    const membership = currentUserId
-      ? await prisma.groupMember.findUnique({
-          where: {
-            groupId_userId: { groupId: post.groupId, userId: currentUserId },
-          },
-        })
-      : null;
-
-    if (post.group?.privacy === 'PRIVATE') {
-      if (!membership || !membership.isApproved) {
-        throw new Error('This post belongs to a private group.');
-      }
-    }
-
-    if (post.status !== 'PUBLISHED') {
-      const isAuthor = currentUserId && post.authorId === currentUserId;
-      const isGroupStaff =
-        membership && membership.isApproved && ['ADMIN', 'MODERATOR'].includes(membership.role);
-      if (!isAuthor && !isGroupStaff) {
-        throw new Error('Post not found');
-      }
-    }
-  } else if (post.status !== 'PUBLISHED' && post.authorId !== currentUserId) {
-    throw new Error('Post not found');
-  }
-
-  // Audience & Block access control (Phase 4)
-  if (currentUserId) {
-    if (post.authorId !== currentUserId) {
-      // Check block
-      const isBlocked = await prisma.userBlock.findFirst({
-        where: {
-          OR: [
-            { blockerId: currentUserId, blockedId: post.authorId },
-            { blockerId: post.authorId, blockedId: currentUserId },
-          ],
-        },
-      });
-      if (isBlocked) {
-        throw new Error('Post not found');
-      }
-
-      if (!post.groupId) {
-        if (post.audience === 'ONLY_ME') {
-          throw new Error('This post is private.');
-        }
-        if (post.audience === 'FRIENDS') {
-          const friendIds = await FriendsService.getFriendIdsForUser(currentUserId);
-          if (!friendIds.has(post.authorId)) {
-            throw new Error('This post is only visible to friends of the author.');
-          }
-        }
-      }
-    }
-  } else {
-    if (!post.groupId && post.audience !== 'PUBLIC') {
-      throw new Error('This post is private. Please sign in to view.');
-    }
-  }
-
-  const [withRole] = await attachAuthorGroupRoles([post], currentUserId);
+  const [withRole] = await attachAuthorGroupRoles(
+    await filterOriginalPosts([post], currentUserId),
+    currentUserId,
+  );
 
   return {
     ...withRole,
@@ -464,7 +426,7 @@ const getPostById = async (id: string, currentUserId?: string) => {
   };
 };
 
-const createPost = async (authorId: string, postData: any, userRole: string) => {
+const createPost = async (authorId: string, postData: any, userRole: string, originalPostId?: string) => {
   const {
     postType = 'CASUAL',
     audience = 'PUBLIC',
@@ -555,14 +517,29 @@ const createPost = async (authorId: string, postData: any, userRole: string) => 
     }
   }
 
-  const newPost = await db.post.create({
+  const [mentionedUserIds, taggedUserIds] = await Promise.all([
+    NotificationService.resolveMentionedUserIdsFromContent(
+      typeof caption === 'string' ? caption : '',
+      Array.isArray(postData.mentionedUserIds) ? postData.mentionedUserIds : [],
+      authorId,
+    ),
+    NotificationService.resolveTaggedUserIds(
+      Array.isArray(postData.taggedUserIds) ? postData.taggedUserIds : [],
+      authorId,
+    ),
+  ]);
+
+  const newPost = await prisma.post.create({
     data: {
       authorId,
       groupId: groupId || null,
+      originalPostId,
       postType,
       status,
       audience: groupId ? 'PUBLIC' : (validAudience as any),
       caption,
+      mentionedUserIds,
+      taggedUserIds,
       title: title || null,
       image: primaryImage,
       images: resolvedImages,
@@ -624,6 +601,9 @@ const createPost = async (authorId: string, postData: any, userRole: string) => 
     },
   });
 
+  if (newPost.status === 'PUBLISHED') {
+    await NotificationService.notifyPostMentions(newPost).catch(console.error);
+  }
   const [withRole] = await attachAuthorGroupRoles([newPost], authorId);
   return withRole;
 };
@@ -637,18 +617,13 @@ const repostPost = async (
 ) => {
   if (!originalPostId) throw new Error('Original post ID is required to share.');
 
-  const original = await prisma.post.findUnique({ where: { id: originalPostId } });
+  const original = await prisma.post.findFirst({
+    where: { id: originalPostId, ...visiblePosts(authorId) },
+  });
   if (!original) throw new Error('Original post not found.');
 
   if (original.audience === 'ONLY_ME') {
     throw new Error('This post is private and cannot be shared.');
-  }
-
-  if (original.audience === 'FRIENDS' && original.authorId !== authorId) {
-    const friendIds = await FriendsService.getFriendIdsForUser(authorId);
-    if (!friendIds.has(original.authorId)) {
-      throw new Error('This post is only visible to friends and cannot be shared.');
-    }
   }
 
   const resolvedGroupId =
@@ -657,6 +632,14 @@ const repostPost = async (
     !['PUBLIC', 'FRIENDS', 'ONLY_ME'].includes(groupId)
       ? groupId.trim()
       : null;
+
+  if (resolvedGroupId) {
+    return createPost(authorId, {
+      groupId: resolvedGroupId,
+      postType: 'REPOST',
+      caption,
+    }, 'USER', original.id);
+  }
 
   return await prisma.post.create({
     data: {
@@ -680,6 +663,12 @@ const repostPost = async (
 };
 
 const toggleLike = async (userId: string, postId: string) => {
+  const post = await prisma.post.findFirst({
+    where: { id: postId, ...visiblePosts(userId) },
+    select: { id: true },
+  });
+  if (!post) throw new Error('Post not found.');
+
   const existingLike = await prisma.like.findUnique({
     where: {
       userId_postId: { userId, postId },
@@ -707,8 +696,8 @@ const toggleLike = async (userId: string, postId: string) => {
 };
 
 const toggleCommentLike = async (userId: string, commentId: string) => {
-  const comment = await prisma.comment.findUnique({
-    where: { id: commentId },
+  const comment = await prisma.comment.findFirst({
+    where: { id: commentId, post: visiblePosts(userId) },
   });
   if (!comment) throw new Error('Comment not found.');
 
@@ -741,6 +730,8 @@ const toggleCommentLike = async (userId: string, commentId: string) => {
 
   if (liked) {
     await NotificationService.notifyCommentLike(userId, commentId).catch(() => {});
+  } else {
+    await NotificationService.removeLikeActor('comment', commentId, comment.userId, userId).catch(() => {});
   }
 
   return { liked, likeCount };
@@ -755,17 +746,22 @@ const createComment = async (
 ) => {
   if (!content || !content.trim()) throw new Error('Comment content cannot be empty.');
 
-  const post = await prisma.post.findUnique({
-    where: { id: postId },
-    select: { id: true, isCommentDisabled: true, deletedAt: true },
+  const post = await prisma.post.findFirst({
+    where: { id: postId, ...visiblePosts(userId) },
+    select: { id: true, isCommentDisabled: true },
   });
 
-  if (!post || post.deletedAt) {
-    throw new Error('Post not found.');
-  }
+  if (!post) throw new Error('Post not found.');
 
   if (post.isCommentDisabled) {
     throw new Error('Commenting has been turned off for this post.');
+  }
+
+  if (parentId && !await prisma.comment.findFirst({
+    where: { id: parentId, postId },
+    select: { id: true },
+  })) {
+    throw new Error('Reply target not found on this post.');
   }
 
   const resolvedMentionIds = await NotificationService.resolveMentionedUserIdsFromContent(
@@ -1028,99 +1024,75 @@ const getPollById = async (pollId: string, currentUserId?: string) => {
   return formatPoll(poll, currentUserId);
 };
 
+const withLockedPoll = async <T>(
+  pollId: string,
+  change: (tx: Prisma.TransactionClient) => Promise<T>,
+) => prisma.$transaction(async (tx) => {
+  const rows = await tx.$queryRaw<{ id: string }[]>`
+    SELECT id FROM "Poll" WHERE id = ${pollId} FOR UPDATE
+  `;
+  if (!rows.length) throw new Error('Poll not found.');
+  return change(tx);
+});
+
 const votePoll = async (userId: string, pollId: string, optionId: string) => {
-  const poll = await db.poll.findUnique({
-    where: { id: pollId },
-    include: {
-      post: { select: { authorId: true, groupId: true } },
-      options: true,
-    },
-  });
-  if (!poll) throw new Error('Poll not found.');
-
-  const isExpired =
-    poll.expiresAt && new Date(poll.expiresAt).getTime() <= Date.now();
-  if (poll.closed || isExpired) {
-    throw new Error('Voting has ended for this poll.');
-  }
-
-  if (poll.post?.groupId) {
-    const group = await prisma.group.findUnique({
-      where: { id: poll.post.groupId },
-      select: { status: true },
+  await withLockedPoll(pollId, async (tx) => {
+    const poll = await tx.poll.findFirst({
+      where: { id: pollId, post: visiblePosts(userId) },
+      include: { post: { select: { groupId: true, group: { select: { status: true } } } }, options: true },
     });
-    if (group?.status === 'PAUSED') {
-      throw new Error('This group is currently paused and not accepting votes.');
+    if (!poll) throw new Error('Poll not found.');
+    if (poll.closed || (poll.expiresAt && poll.expiresAt <= new Date())) {
+      throw new Error('Voting has ended for this poll.');
     }
-    if (group?.status === 'ARCHIVED' || group?.status === 'DELETED') {
-      throw new Error('This group is no longer active.');
-    }
-    const membership = await prisma.groupMember.findFirst({
-      where: { groupId: poll.post.groupId, userId, isApproved: true },
-    });
-    if (!membership) {
-      throw new Error('You must be a member of this group to vote.');
-    }
-  }
 
-  const option = poll.options.find((o: any) => o.id === optionId);
-  if (!option) throw new Error('Option not found.');
-
-  const existingVote = await db.pollVote.findUnique({
-    where: {
-      userId_optionId: { userId, optionId },
-    },
-  });
-
-  if (existingVote) {
-    await db.pollVote.delete({ where: { id: existingVote.id } });
-  } else {
-    if (!poll.multiple) {
-      await db.pollVote.deleteMany({
-        where: {
-          userId,
-          option: { pollId: poll.id },
-        },
+    if (poll.post.groupId) {
+      if (poll.post.group?.status !== 'ACTIVE') {
+        throw new Error('This group is not accepting votes.');
+      }
+      const membership = await tx.groupMember.findFirst({
+        where: { groupId: poll.post.groupId, userId, isApproved: true },
       });
+      if (!membership) throw new Error('You must be a member of this group to vote.');
     }
-    await db.pollVote.create({
-      data: { userId, optionId },
-    });
-  }
 
-  return await getPollById(pollId, userId);
+    if (!poll.options.some((option) => option.id === optionId)) {
+      throw new Error('Option not found.');
+    }
+
+    const removed = await tx.pollVote.deleteMany({ where: { userId, optionId } });
+    if (removed.count) return;
+
+    if (!poll.multiple) {
+      await tx.pollVote.deleteMany({ where: { userId, option: { pollId } } });
+    }
+    await tx.pollVote.create({ data: { userId, optionId } });
+    if (!poll.firstVotedAt) {
+      await tx.poll.update({ where: { id: pollId }, data: { firstVotedAt: new Date() } });
+    }
+  });
+
+  return getPollById(pollId, userId);
 };
 
-const togglePollStatus = async (
-  userId: string,
-  userRole: string,
-  pollId: string
-) => {
-  const poll = await db.poll.findUnique({
-    where: { id: pollId },
-    include: { post: { select: { authorId: true } } },
-  });
-  if (!poll) throw new Error('Poll not found.');
+const togglePollStatus = async (userId: string, userRole: string, pollId: string) => {
+  await withLockedPoll(pollId, async (tx) => {
+    const poll = await tx.poll.findUniqueOrThrow({
+      where: { id: pollId },
+      include: { post: { select: { authorId: true } } },
+    });
+    if (poll.post.authorId !== userId && !['ADMIN', 'MODERATOR'].includes(userRole)) {
+      throw new Error('Only the author can change the status of this poll.');
+    }
 
-  const isAuthor = poll.post?.authorId === userId;
-  const isStaff = ['ADMIN', 'MODERATOR'].includes(userRole);
-  if (!isAuthor && !isStaff) {
-    throw new Error('Only the author can change the status of this poll.');
-  }
-
-  const isCurrentlyClosed =
-    poll.closed ||
-    (poll.expiresAt && new Date(poll.expiresAt).getTime() <= Date.now());
-
-  await db.poll.update({
-    where: { id: pollId },
-    data: {
-      closed: !isCurrentlyClosed,
-      expiresAt: isCurrentlyClosed ? null : poll.expiresAt,
-    },
+    const closed = poll.closed || Boolean(poll.expiresAt && poll.expiresAt <= new Date());
+    await tx.poll.update({
+      where: { id: pollId },
+      data: { closed: !closed, expiresAt: closed ? null : poll.expiresAt },
+    });
   });
 
-  return await getPollById(pollId, userId);
+  return getPollById(pollId, userId);
 };
 
 const updatePoll = async (
@@ -1133,67 +1105,59 @@ const updatePoll = async (
     multiple?: boolean;
     closed?: boolean;
     expiresAt?: string | null;
-  }
+  },
 ) => {
-  const poll = await db.poll.findUnique({
-    where: { id: pollId },
-    include: { post: { select: { authorId: true } }, options: true },
-  });
-  if (!poll) throw new Error('Poll not found.');
+  await withLockedPoll(pollId, async (tx) => {
+    const poll = await tx.poll.findUniqueOrThrow({
+      where: { id: pollId },
+      include: {
+        post: { select: { authorId: true } },
+        options: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
+      },
+    });
+    if (poll.post.authorId !== userId && !['ADMIN', 'MODERATOR'].includes(userRole)) {
+      throw new Error('Only the author can update this poll.');
+    }
 
-  const isAuthor = poll.post?.authorId === userId;
-  const isStaff = ['ADMIN', 'MODERATOR'].includes(userRole);
-  if (!isAuthor && !isStaff) {
-    throw new Error('Only the author can update this poll.');
-  }
-
-  const updateData: any = {};
-  if (input.question !== undefined) {
-    const q = input.question.trim();
-    if (q.length < 8 || q.length > 200) {
+    const question = input.question?.trim() ?? poll.question;
+    if (question.length < 8 || question.length > 200) {
       throw new Error('Write a question between 8 and 200 characters.');
     }
-    updateData.question = q;
-  }
-  if (input.multiple !== undefined) {
-    updateData.multiple = Boolean(input.multiple);
-  }
-  if (input.closed !== undefined) {
-    updateData.closed = Boolean(input.closed);
-  }
-  if (input.expiresAt !== undefined) {
-    updateData.expiresAt = input.expiresAt ? new Date(input.expiresAt) : null;
-  }
-
-  if (input.options && Array.isArray(input.options)) {
-    const cleanOptions = input.options
-      .map((o) => (typeof o === 'string' ? o.trim() : ''))
-      .filter(Boolean);
-    if (cleanOptions.length < 2 || cleanOptions.length > 6) {
+    const options = input.options?.map((option) => option.trim()).filter(Boolean);
+    if (options && (options.length < 2 || options.length > 6)) {
       throw new Error('Add between two and six answers.');
     }
-    if (
-      new Set(cleanOptions.map((o: string) => o.toLowerCase())).size !==
-      cleanOptions.length
-    ) {
+    if (options && new Set(options.map((option) => option.toLowerCase())).size !== options.length) {
       throw new Error('Each answer needs to be different.');
     }
 
-    await prisma.$transaction(async (tx: any) => {
-      await tx.poll.update({ where: { id: pollId }, data: updateData });
-      await tx.pollOption.deleteMany({ where: { pollId } });
-      await tx.pollOption.createMany({
-        data: cleanOptions.map((text) => ({ pollId, text })),
-      });
-    });
-    return await getPollById(pollId, userId);
-  }
+    // Older options may share a creation timestamp. Compare their text to
+    // recognize a round trip from the existing editor without replacing IDs.
+    const optionsChanged = Boolean(options && (options.length !== poll.options.length
+      || options.some((text) => !poll.options.some((option) => option.text === text))));
+    const multiple = input.multiple ?? poll.multiple;
+    if (poll.firstVotedAt && (optionsChanged || question !== poll.question || multiple !== poll.multiple)) {
+      throw new Error('The question, answers, and voting mode are locked after the first vote.');
+    }
 
-  await db.poll.update({
-    where: { id: pollId },
-    data: updateData,
+    if (optionsChanged && options) {
+      await tx.pollOption.deleteMany({ where: { pollId } });
+      await tx.pollOption.createMany({ data: options.map((text) => ({ pollId, text })) });
+    }
+    await tx.poll.update({
+      where: { id: pollId },
+      data: {
+        question,
+        multiple,
+        closed: input.closed,
+        expiresAt: input.expiresAt === undefined
+          ? undefined
+          : input.expiresAt ? new Date(input.expiresAt) : null,
+      },
+    });
   });
-  return await getPollById(pollId, userId);
+
+  return getPollById(pollId, userId);
 };
 
 const deletePoll = async (userId: string, userRole: string, pollId: string) => {
@@ -1220,6 +1184,7 @@ const deletePoll = async (userId: string, userRole: string, pollId: string) => {
 };
 
 export const PostService = {
+  filterOriginalPosts,
   attachAuthorGroupRoles,
   getFeed,
   getPostById,

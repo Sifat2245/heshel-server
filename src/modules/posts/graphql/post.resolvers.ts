@@ -1,4 +1,6 @@
+import { NotificationService } from '../../notifications/notification.service.js';
 import type { GraphQLContext } from '../../../graphql/graphql.types.js';
+import { groupPostAccess, visiblePosts } from '../post-visibility.js';
 import { PostService } from '../post.service.js';
 import { FriendsService } from '../../friends/friends.service.js';
 
@@ -13,6 +15,39 @@ function fromBase64(str: string): string {
     return '';
   }
 }
+
+function decodeRankedCursor(cursor: string): string[] {
+  if (cursor.length > 16000) throw new Error('Invalid feed cursor.');
+  try {
+    const ids: unknown = JSON.parse(fromBase64(cursor.slice('ranked:'.length)));
+    if (Array.isArray(ids) && ids.length <= 200 &&
+      ids.every((id) => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(id))) {
+      return [...new Set<string>(ids)];
+    }
+  } catch {
+    throw new Error('Invalid feed cursor.');
+  }
+  throw new Error('Invalid feed cursor.');
+}
+
+const postPeople = async (ids: string[] | undefined, context: GraphQLContext) => {
+  if (!ids?.length) return [];
+  const viewerId = context.currentUser?.id;
+  const people = await context.prisma.user.findMany({
+    where: {
+      id: { in: ids },
+      status: 'ACTIVE',
+      isBanned: false,
+      deletedAt: null,
+      ...(viewerId ? {
+        blocksIssued: { none: { blockedId: viewerId } },
+        blocksReceived: { none: { blockerId: viewerId } },
+      } : {}),
+    },
+    select: { id: true, name: true, image: true, profile: { select: { username: true } } },
+  });
+  return people.map(({ profile, ...person }) => ({ ...person, username: profile?.username }));
+};
 
 export const postResolvers = {
   Query: {
@@ -51,39 +86,7 @@ export const postResolvers = {
         where.authorId = authorId;
       }
 
-      if (groupId) {
-        const targetGroup = await context.prisma.group.findUnique({
-          where: { id: groupId },
-          select: { id: true, privacy: true },
-        });
-        if (!targetGroup) {
-          return {
-            edges: [],
-            pageInfo: {
-              hasNextPage: false,
-              hasPreviousPage: false,
-              startCursor: null,
-              endCursor: null,
-            },
-            totalCount: 0,
-          };
-        }
-        if (targetGroup.privacy === 'PRIVATE' || (targetGroup.privacy as any) === 'SECRET') {
-          if (!currentUserId) {
-            throw new Error('This group is private. Please sign in to view its posts.');
-          }
-          const isPlatformStaff = context.currentUser?.role && ['ADMIN', 'MODERATOR'].includes(context.currentUser.role);
-          if (!isPlatformStaff) {
-            const membership = await context.prisma.groupMember.findUnique({
-              where: { groupId_userId: { groupId, userId: currentUserId } },
-            });
-            if (!membership || !membership.isApproved) {
-              throw new Error('This group is private. You must be an approved member to view its posts.');
-            }
-          }
-        }
-        where.groupId = groupId;
-      }
+      if (groupId) where.groupId = groupId;
 
       if (search) {
         where.OR = [
@@ -144,11 +147,11 @@ export const postResolvers = {
         const allowedAuthorIds = Array.from(
           new Set([...friendIdsSet, ...followingIds, currentUserId])
         );
-        where.authorId = { in: allowedAuthorIds };
+        where.authorId = { in: authorId ? allowedAuthorIds.filter((id) => id === authorId) : allowedAuthorIds };
       } else if (upperFilter === 'RECIPES') {
         where.postType = 'RECIPE';
       } else if (upperFilter === 'GROUPS' && currentUserId) {
-        where.groupId = { in: myGroupIds };
+        where.groupId = { in: groupId ? myGroupIds.filter((id) => id === groupId) : myGroupIds };
       }
 
       // Filter out blocked/blocking users
@@ -209,11 +212,13 @@ export const postResolvers = {
               where.audience = isFriend ? { in: ['PUBLIC', 'FRIENDS'] } : 'PUBLIC';
             }
           } else if (upperFilter === 'FRIENDS' || upperFilter === 'FOLLOWING') {
-            where.OR = [
+            const audienceOr = [
               { authorId: currentUserId },
               { audience: 'PUBLIC' },
               { audience: 'FRIENDS', authorId: { in: friendIds } },
             ];
+            where.AND = [{ OR: audienceOr }, ...(where.OR ? [{ OR: where.OR }] : [])];
+            delete where.OR;
           } else {
             // Default Smart Candidate Sourcing:
             // 1. Own posts
@@ -289,35 +294,7 @@ export const postResolvers = {
         }
       }
 
-      // If not querying a specific group, ensure posts from private groups do not leak into the general feed
-      if (!groupId) {
-        const groupPrivacyCondition = {
-          OR: [
-            { groupId: null },
-            { group: { privacy: 'PUBLIC' } },
-            ...(currentUserId
-              ? [
-                  {
-                    group: {
-                      members: {
-                        some: { userId: currentUserId, isApproved: true },
-                      },
-                    },
-                  },
-                ]
-              : []),
-          ],
-        };
-
-        if (where.AND) {
-          where.AND.push(groupPrivacyCondition);
-        } else if (where.OR) {
-          where.AND = [{ OR: where.OR }, groupPrivacyCondition];
-          delete where.OR;
-        } else {
-          where.AND = [groupPrivacyCondition];
-        }
-      }
+      where.AND = [...(where.AND || []), groupPostAccess(currentUserId)];
 
       let cursorObj: { id: string } | undefined = undefined;
       if (after) {
@@ -404,13 +381,31 @@ export const postResolvers = {
       let nodes: any[] = [];
       let hasNextPage = false;
 
-      if (isRankedFeed) {
+      let rankedIds: string[] | undefined;
+      if (isRankedFeed && after?.startsWith('ranked:')) {
+        const remaining = decodeRankedCursor(after);
+        if (!remaining.length) {
+          return {
+            edges: [],
+            pageInfo: { hasNextPage: false, hasPreviousPage: true, startCursor: null, endCursor: null },
+            totalCount: await context.prisma.post.count({ where }),
+          };
+        }
+        const candidates = await context.prisma.post.findMany({
+          where: { AND: [where, { id: { in: remaining } }] },
+          include: postInclude,
+        });
+        const byId = new Map(candidates.map((post) => [post.id, post]));
+        rankedIds = remaining.filter((id) => byId.has(id));
+        nodes = rankedIds.slice(0, limit).map((id) => byId.get(id)!);
+        hasNextPage = rankedIds.length > limit;
+      } else if (isRankedFeed) {
         // Facebook-style Candidate Scoring & Ranking
         const candidateLimit = 200;
         const candidates = await context.prisma.post.findMany({
           where,
           take: candidateLimit,
-          orderBy: { createdAt: 'desc' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           include: postInclude,
         });
 
@@ -469,7 +464,8 @@ export const postResolvers = {
           if (b.score !== a.score) {
             return b.score - a.score;
           }
-          return new Date(b.post.createdAt).getTime() - new Date(a.post.createdAt).getTime();
+          return new Date(b.post.createdAt).getTime() - new Date(a.post.createdAt).getTime()
+            || b.post.id.localeCompare(a.post.id);
         });
 
         let startIndex = 0;
@@ -481,6 +477,7 @@ export const postResolvers = {
           }
         }
 
+        rankedIds = scoredCandidates.slice(startIndex).map(({ post }) => post.id);
         const paged = scoredCandidates.slice(startIndex, startIndex + limit);
         hasNextPage = startIndex + limit < scoredCandidates.length;
         nodes = paged.map((item) => item.post);
@@ -490,7 +487,7 @@ export const postResolvers = {
           where,
           take: limit + 1,
           ...(cursorObj ? { cursor: cursorObj, skip: 1 } : {}),
-          orderBy: { createdAt: 'desc' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           include: postInclude,
         });
 
@@ -498,10 +495,15 @@ export const postResolvers = {
         nodes = hasNextPage ? posts.slice(0, limit) : posts;
       }
 
-      const nodesWithRoles = await PostService.attachAuthorGroupRoles(nodes, currentUserId);
+      const nodesWithRoles = await PostService.attachAuthorGroupRoles(
+        await PostService.filterOriginalPosts(nodes, currentUserId),
+        currentUserId,
+      );
 
-      const edges = nodesWithRoles.map((post: any) => ({
-        cursor: toBase64(post.id),
+      const edges = nodesWithRoles.map((post: any, index) => ({
+        cursor: rankedIds
+          ? `ranked:${toBase64(JSON.stringify(rankedIds.slice(index + 1)))}`
+          : toBase64(post.id),
         node: {
           ...post,
           likeCount: post._count?.likes ?? 0,
@@ -663,6 +665,8 @@ export const postResolvers = {
         id: string;
         input: {
           caption?: string;
+          mentionedUserIds?: string[];
+          taggedUserIds?: string[];
           title?: string;
           audience?: any;
           image?: string;
@@ -705,6 +709,19 @@ export const postResolvers = {
       }
 
       const updateData: any = {};
+      if (args.input.caption !== undefined || args.input.mentionedUserIds) {
+        updateData.mentionedUserIds = await NotificationService.resolveMentionedUserIdsFromContent(
+          (args.input.caption === undefined ? existing.caption : args.input.caption) || '',
+          args.input.mentionedUserIds ?? existing.mentionedUserIds,
+          existing.authorId,
+        );
+      }
+      if (args.input.taggedUserIds) {
+        updateData.taggedUserIds = await NotificationService.resolveTaggedUserIds(
+          args.input.taggedUserIds,
+          existing.authorId,
+        );
+      }
       if (args.input.caption !== undefined) updateData.caption = args.input.caption;
       if (args.input.title !== undefined) updateData.title = args.input.title;
       if (args.input.audience !== undefined) updateData.audience = args.input.audience;
@@ -723,11 +740,18 @@ export const postResolvers = {
         }
       }
 
-      await context.prisma.post.update({
+      const updated = await context.prisma.post.update({
         where: { id: args.id },
         data: updateData,
       });
 
+      if (updated.status === 'PUBLISHED' && (updateData.mentionedUserIds || updateData.taggedUserIds)) {
+        await NotificationService.notifyPostMentions(
+          updated,
+          [...existing.mentionedUserIds, ...existing.taggedUserIds],
+          context.currentUser.id,
+        ).catch(console.error);
+      }
       const fullUpdatedPost = await PostService.getPostById(args.id, context.currentUser.id);
       return fullUpdatedPost;
     },
@@ -826,7 +850,7 @@ export const postResolvers = {
 
     updateComment: async (
       _parent: unknown,
-      args: { id: string; content: string },
+      args: { id: string; content: string; mentionedUserIds?: string[] },
       context: GraphQLContext
     ) => {
       if (!context.currentUser) {
@@ -835,16 +859,21 @@ export const postResolvers = {
       if (!args.content || !args.content.trim()) {
         throw new Error('Comment content cannot be empty.');
       }
-      const comment = await context.prisma.comment.findUnique({
-        where: { id: args.id },
+      const comment = await context.prisma.comment.findFirst({
+        where: { id: args.id, post: visiblePosts(context.currentUser.id) },
       });
       if (!comment) throw new Error('Comment not found.');
       if (comment.userId !== context.currentUser.id) {
         throw new Error('You can only edit your own comments.');
       }
+      const mentionedUserIds = await NotificationService.resolveMentionedUserIdsFromContent(
+        args.content.trim(),
+        args.mentionedUserIds ?? comment.mentionedUserIds,
+        context.currentUser.id,
+      );
       const updated = await context.prisma.comment.update({
         where: { id: args.id },
-        data: { content: args.content.trim() },
+        data: { content: args.content.trim(), mentionedUserIds },
         include: {
           user: { select: { id: true, name: true, image: true, role: true } },
           replies: {
@@ -855,6 +884,8 @@ export const postResolvers = {
           },
         },
       });
+      await NotificationService.notifyNewCommentMentions(updated, comment.mentionedUserIds)
+        .catch(console.error);
       return {
         ...updated,
         createdAt: updated.createdAt.toISOString(),
@@ -1054,6 +1085,10 @@ export const postResolvers = {
   },
 
   Post: {
+    mentionedUsers: (post: { mentionedUserIds?: string[] }, _args: unknown, context: GraphQLContext) =>
+      postPeople(post.mentionedUserIds, context),
+    taggedUsers: (post: { taggedUserIds?: string[] }, _args: unknown, context: GraphQLContext) =>
+      postPeople(post.taggedUserIds, context),
     audience: (post: any) => {
       const aud = String(post.audience || 'PUBLIC').toUpperCase();
       return ['PUBLIC', 'FRIENDS', 'ONLY_ME'].includes(aud) ? aud : 'PUBLIC';

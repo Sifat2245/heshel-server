@@ -54,7 +54,7 @@ const apiLimiter = rateLimit({
 app.all('/api/auth/{*splat}', authLimiter, toNodeHandler(auth));
 
 // 5. GraphQL Yoga Endpoint (Protected with api limiter)
-app.use(yoga.graphqlEndpoint, apiLimiter, yoga);
+app.use(yoga.graphqlEndpoint, apiLimiter, (req, res) => yoga(req, res, { res }));
 
 // 6. Express Body Parsers (For REST API endpoints)
 app.use(express.json({ limit: '15mb' }));

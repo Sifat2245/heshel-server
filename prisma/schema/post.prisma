@@ -10,6 +10,8 @@ model Post {
   status          PostStatus    @default(PUBLISHED)
   audience        PostAudience  @default(PUBLIC)
 
+  mentionedUserIds String[] @default([])
+  taggedUserIds    String[] @default([])
   caption         String?       @db.Text
   
   title           String?
@@ -97,6 +99,7 @@ model Poll {
   multiple   Boolean      @default(false)
   closed     Boolean      @default(false)
   expiresAt  DateTime?
+  firstVotedAt DateTime?
   options    PollOption[]
   createdAt  DateTime     @default(now())
   updatedAt  DateTime     @updatedAt

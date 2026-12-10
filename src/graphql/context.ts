@@ -1,134 +1,82 @@
+import type { ServerResponse } from 'node:http';
 import type { YogaInitialContext } from 'graphql-yoga';
 import auth from '../lib/auth.js';
 import prisma from '../lib/prisma.js';
 import jwtUtils from '../shared/utils/jwt.js';
 import { env } from '../config/env.js';
-import type { GraphQLContext, GraphQLUser } from './graphql.types.js';
+import type { GraphQLContext } from './graphql.types.js';
 
-function parseCookies(cookieHeader: string | null): Record<string, string> {
-  const list: Record<string, string> = {};
-  if (!cookieHeader) return list;
-  cookieHeader.split(';').forEach((cookie) => {
-    const parts = cookie.split('=');
-    const name = parts.shift()?.trim();
-    if (name) {
-      list[name] = decodeURIComponent(parts.join('='));
-    }
-  });
-  return list;
-}
+const actorSelect = {
+  id: true,
+  name: true,
+  email: true,
+  image: true,
+  role: true,
+  isBanned: true,
+  status: true,
+  bio: true,
+  coverImage: true,
+  phone: true,
+  emailVerified: true,
+} as const;
 
-export const createContext = async (initialContext: YogaInitialContext): Promise<GraphQLContext> => {
-  let currentUser: GraphQLUser | null = null;
-  let session: any | null = null;
+export const createContext = async (
+  initialContext: YogaInitialContext & { res?: ServerResponse },
+): Promise<GraphQLContext> => {
+  const context: GraphQLContext = { ...initialContext, prisma, currentUser: null, session: null };
+  const { headers } = initialContext.request;
+
+  const setActor = async (userId: string, session: GraphQLContext['session']) => {
+    const user = await prisma.user.findUnique({ where: { id: userId }, select: actorSelect });
+    if (user?.status !== 'ACTIVE' || user.isBanned) return;
+    context.currentUser = user;
+    context.session = session;
+    initialContext.res?.setHeader('Cache-Control', 'private, no-store');
+  };
 
   try {
-    const headers = initialContext.request.headers;
-    const authHeader = headers.get('authorization');
-    let token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    const { response, headers: sessionHeaders } = await auth.api.getSession({
+      headers,
+      returnHeaders: true,
+      query: { disableCookieCache: true },
+    });
+    const cookies = sessionHeaders?.getSetCookie() ?? [];
+    if (cookies.length) initialContext.res?.appendHeader('Set-Cookie', cookies);
 
-    const cookieHeader = headers.get('cookie');
-    const cookies = parseCookies(cookieHeader);
-
-    // 1. Fallback to accessToken cookie if Bearer header is missing
-    if (!token && cookies['accessToken']) {
-      token = cookies['accessToken'];
+    if (response?.user.id) {
+      await setActor(response.user.id, response.session);
+      return context;
     }
-
-    // 2. Try JWT token verification
-    if (token) {
-      try {
-        const decoded: any = jwtUtils.verifyToken(token, env.JWT_ACCESS_SECRET);
-        if (decoded && decoded.id) {
-          const user = await prisma.user.findUnique({
-            where: { id: decoded.id },
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              image: true,
-              role: true,
-              isBanned: true,
-              bio: true,
-              coverImage: true,
-              phone: true,
-              emailVerified: true,
-            },
-          });
-          if (user && !user.isBanned) {
-            currentUser = user as GraphQLUser;
-          }
-        }
-      } catch {
-        // Not a valid JWT, check if it's a Better Auth session token
-      }
-    }
-
-    // 3. Check session database for heshel.session_token
-    if (!currentUser) {
-      const sessionToken = cookies['heshel.session_token'] || token;
-      if (sessionToken) {
-        try {
-          const dbSession = await prisma.session.findUnique({
-            where: { token: sessionToken },
-            include: { user: true },
-          });
-
-          if (dbSession && new Date(dbSession.expiresAt) > new Date()) {
-            if (dbSession.user && !dbSession.user.isBanned) {
-              currentUser = dbSession.user as GraphQLUser;
-              session = dbSession;
-            }
-          }
-        } catch {
-          // Session lookup failed, continue to auth.api
-        }
-      }
-    }
-
-    // 4. Fallback to Better Auth API getSession
-    if (!currentUser) {
-      try {
-        const authSession = await auth.api.getSession({
-          headers: headers as any,
-        });
-
-        if (authSession?.user?.id) {
-          const user = await prisma.user.findUnique({
-            where: { id: authSession.user.id },
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              image: true,
-              role: true,
-              status: true,
-              isBanned: true,
-              bio: true,
-              coverImage: true,
-              phone: true,
-              emailVerified: true,
-            },
-          });
-          if (user && (user as any).status !== 'DELETED' && !user.isBanned) {
-            currentUser = user as GraphQLUser;
-            session = authSession.session;
-          }
-        }
-      } catch {
-        // Session check failed safely
-      }
-    }
-  } catch (err) {
-    // Unauthenticated queries continue safely with null user
+  } catch {
+    // A legacy Bearer credential can still be checked below.
   }
 
-  return {
-    ...initialContext,
-    prisma,
-    currentUser,
-    session,
-  };
+  try {
+    // Existing REST clients can still authorize GraphQL using a Bearer credential.
+    const authorization = headers.get('authorization');
+    const bearer = authorization?.startsWith('Bearer ') ? authorization.slice(7).trim() : null;
+    const accessCookie = headers.get('cookie')?.match(/(?:^|;\s*)accessToken=([^;]*)/)?.[1];
+    const token = bearer || (accessCookie ? decodeURIComponent(accessCookie) : null);
+    if (!token) return context;
+
+    let userId: string | undefined;
+    try {
+      const decoded = jwtUtils.verifyToken(token, env.JWT_ACCESS_SECRET) as { id?: string } | null;
+      userId = decoded?.id;
+    } catch {
+      // Some older clients send the underlying session token as a Bearer credential.
+    }
+    if (userId) {
+      await setActor(userId, null);
+    } else if (bearer) {
+      const session = await prisma.session.findUnique({ where: { token: bearer } });
+      if (session && session.expiresAt > new Date()) await setActor(session.userId, session);
+    }
+  } catch {
+    // Public GraphQL operations are available without an authenticated actor.
+  }
+
+  return context;
 };
 
 export default createContext;

@@ -99,7 +99,15 @@ export const userTypeDefs = /* GraphQL */ `
     showNutritionOverlay: Boolean
   }
 
+  type ViewerSession {
+    id: ID!
+    userId: ID!
+    token: String!
+    expiresAt: String!
+  }
+
   type Query {
+    viewerSession: ViewerSession
     me: UserProfile
     userProfile(id: ID, username: String): UserProfile
     userPreferences: UserPreferences

@@ -1,5 +1,6 @@
 import prisma from '../../lib/prisma.js';
 import { FriendsService } from '../friends/friends.service.js';
+import { groupPostAccess } from '../posts/post-visibility.js';
 import { PostService } from '../posts/post.service.js';
 
 export interface PostSearchFilters {
@@ -574,6 +575,7 @@ export class SearchService {
       });
     }
 
+    postWhere.AND.push(groupPostAccess(currentUserId));
     const posts = await prisma.post.findMany({
       where: postWhere,
       take: 25,
@@ -643,7 +645,10 @@ export class SearchService {
       },
     });
 
-    const postsWithRoles = await PostService.attachAuthorGroupRoles(posts, currentUserId);
+    const postsWithRoles = await PostService.attachAuthorGroupRoles(
+      await PostService.filterOriginalPosts(posts, currentUserId),
+      currentUserId,
+    );
 
     const formattedPosts = postsWithRoles.map((post: any) => ({
       ...post,
