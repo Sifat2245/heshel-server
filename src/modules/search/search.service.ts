@@ -632,11 +632,7 @@ export class SearchService {
             post: { select: { authorId: true } },
             options: {
               include: {
-                votes: {
-                  include: {
-                    user: { select: { id: true, name: true, image: true, role: true } },
-                  },
-                },
+                votes: { select: { userId: true } },
               },
               orderBy: { createdAt: 'asc' },
             },

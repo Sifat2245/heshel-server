@@ -1,18 +1,22 @@
 import type { Prisma } from '@prisma/client';
+import { groupAdminWhere } from '../groups/group-visibility.js';
 
-export function groupPostAccess(viewerId?: string): Prisma.PostWhereInput {
-  return {
-    OR: [
-      { groupId: null },
-      { group: { status: { not: 'DELETED' }, privacy: 'PUBLIC' } },
-      ...(viewerId ? [{
-        group: {
-          status: { not: 'DELETED' as const },
-          members: { some: { userId: viewerId, isApproved: true } },
-        },
-      }] : []),
-    ],
-  };
+export function groupPostAccess(viewerId?: string, includeArchived = false): Prisma.PostWhereInput {
+  const activeOrPaused: Prisma.GroupWhereInput = { status: { in: ['ACTIVE', 'PAUSED'] } };
+  const allowed: Prisma.PostWhereInput[] = [
+    { groupId: null },
+    { group: { ...activeOrPaused, privacy: 'PUBLIC' } },
+  ];
+  if (viewerId) {
+    allowed.push({ group: {
+      ...activeOrPaused,
+      members: { some: { userId: viewerId, isApproved: true } },
+    } });
+    if (includeArchived) {
+      allowed.push({ group: { status: 'ARCHIVED', ...groupAdminWhere(viewerId) } });
+    }
+  }
+  return { OR: allowed };
 }
 
 export function visiblePosts(viewerId?: string, includeUnpublished = false): Prisma.PostWhereInput {
@@ -48,6 +52,6 @@ export function visiblePosts(viewerId?: string, includeUnpublished = false): Pri
         blocksReceived: { none: { blockerId: viewerId } },
       },
     } : {}),
-    AND: [groupPostAccess(viewerId), { OR: audience }, { OR: status }],
+    AND: [groupPostAccess(viewerId, true), { OR: audience }, { OR: status }],
   };
 }

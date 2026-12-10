@@ -49,6 +49,65 @@ const postPeople = async (ids: string[] | undefined, context: GraphQLContext) =>
   return people.map(({ profile, ...person }) => ({ ...person, username: profile?.username }));
 };
 
+type CommentPageArgs = { first?: number; after?: string; focusCommentId?: string };
+
+const getCommentPage = async (postId: string, args: CommentPageArgs, context: GraphQLContext) => {
+  const viewerId = context.currentUser?.id;
+  const limit = Math.max(1, Math.min(50, args.first ?? 20));
+  const commentDetails = {
+    user: { select: { id: true, name: true, image: true } },
+    _count: { select: { likes: true } },
+    likes: viewerId ? { where: { userId: viewerId }, select: { id: true } } : false as const,
+  };
+  const include = {
+    ...commentDetails,
+    replies: { where: { postId }, orderBy: [{ createdAt: 'asc' as const }, { id: 'asc' as const }], include: commentDetails },
+  };
+  const where = { postId, parentId: null, post: visiblePosts(viewerId, true) };
+  let cursor: { id: string; createdAt: Date } | undefined;
+  if (args.after) {
+    try {
+      const [timestamp, id] = JSON.parse(fromBase64(args.after));
+      const createdAt = new Date(timestamp);
+      if (typeof id !== 'string' || typeof timestamp !== 'string' || Number.isNaN(createdAt.getTime())) {
+        throw new Error('Invalid comment cursor.');
+      }
+      cursor = { id, createdAt };
+    } catch {
+      throw new Error('Invalid comment cursor.');
+    }
+  }
+  const rows = await context.prisma.comment.findMany({
+    where: {
+      ...where,
+      ...(cursor ? { OR: [
+        { createdAt: { lt: cursor.createdAt } },
+        { createdAt: cursor.createdAt, id: { lt: cursor.id } },
+      ] } : {}),
+    },
+    include,
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    take: limit + 1,
+  });
+
+  const nodes = rows.slice(0, limit);
+  const focusId = args.focusCommentId;
+  const alreadyLoaded = focusId && nodes.some((comment) =>
+    comment.id === focusId || comment.replies.some((reply) => reply.id === focusId));
+  const focusedThread = focusId && !alreadyLoaded
+    ? await context.prisma.comment.findFirst({
+      where: { ...where, OR: [{ id: focusId }, { replies: { some: { id: focusId, postId } } }] },
+      include,
+    })
+    : null;
+
+  const last = nodes.at(-1);
+  const endCursor = rows.length > limit && last
+    ? toBase64(JSON.stringify([last.createdAt.toISOString(), last.id]))
+    : null;
+  return { nodes, focusedThread, endCursor };
+};
+
 export const postResolvers = {
   Query: {
     feed: async (
@@ -294,7 +353,7 @@ export const postResolvers = {
         }
       }
 
-      where.AND = [...(where.AND || []), groupPostAccess(currentUserId)];
+      where.AND = [...(where.AND || []), groupPostAccess(currentUserId, Boolean(groupId))];
 
       let cursorObj: { id: string } | undefined = undefined;
       if (after) {
@@ -313,13 +372,6 @@ export const postResolvers = {
             image: true,
             role: true,
             bio: true,
-            profile: {
-              select: {
-                city: true,
-                work: true,
-                education: true,
-              },
-            },
           },
         },
         group: {
@@ -364,11 +416,7 @@ export const postResolvers = {
             post: { select: { authorId: true } },
             options: {
               include: {
-                votes: {
-                  include: {
-                    user: { select: { id: true, name: true, image: true, role: true } },
-                  },
-                },
+                votes: { select: { userId: true } },
               },
               orderBy: { createdAt: 'asc' as const },
             },
@@ -382,34 +430,33 @@ export const postResolvers = {
       let hasNextPage = false;
 
       let rankedIds: string[] | undefined;
+      let count: Promise<number> | undefined;
+      const totalCount = () => (count ??= context.prisma.post.count({ where }));
       if (isRankedFeed && after?.startsWith('ranked:')) {
         const remaining = decodeRankedCursor(after);
-        if (!remaining.length) {
-          return {
-            edges: [],
-            pageInfo: { hasNextPage: false, hasPreviousPage: true, startCursor: null, endCursor: null },
-            totalCount: await context.prisma.post.count({ where }),
-          };
-        }
-        const candidates = await context.prisma.post.findMany({
+        const candidates = remaining.length ? await context.prisma.post.findMany({
           where: { AND: [where, { id: { in: remaining } }] },
-          include: postInclude,
-        });
-        const byId = new Map(candidates.map((post) => [post.id, post]));
-        rankedIds = remaining.filter((id) => byId.has(id));
-        nodes = rankedIds.slice(0, limit).map((id) => byId.get(id)!);
-        hasNextPage = rankedIds.length > limit;
+          select: { id: true },
+        }) : [];
+        const eligible = new Set(candidates.map(({ id }) => id));
+        rankedIds = remaining.filter((id) => eligible.has(id));
       } else if (isRankedFeed) {
-        // Facebook-style Candidate Scoring & Ranking
-        const candidateLimit = 200;
         const candidates = await context.prisma.post.findMany({
           where,
-          take: candidateLimit,
+          take: 200,
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-          include: postInclude,
+          select: {
+            id: true,
+            authorId: true,
+            groupId: true,
+            postType: true,
+            createdAt: true,
+            author: { select: { profile: { select: { city: true, work: true, education: true } } } },
+            _count: { select: { likes: true, comments: true, reposts: true } },
+          },
         });
 
-        const scoredCandidates = candidates.map((post: any) => {
+        const scoredCandidates = candidates.map((post) => {
           const authorProfile = post.author?.profile;
           const authorCity = authorProfile?.city?.trim().toLowerCase();
           const authorWork = authorProfile?.work?.trim().toLowerCase();
@@ -478,9 +525,21 @@ export const postResolvers = {
         }
 
         rankedIds = scoredCandidates.slice(startIndex).map(({ post }) => post.id);
-        const paged = scoredCandidates.slice(startIndex, startIndex + limit);
-        hasNextPage = startIndex + limit < scoredCandidates.length;
-        nodes = paged.map((item) => item.post);
+      }
+
+      if (rankedIds) {
+        const pageIds = rankedIds.slice(0, limit);
+        const posts = pageIds.length ? await context.prisma.post.findMany({
+          where: { AND: [where, { id: { in: pageIds } }] },
+          include: postInclude,
+        }) : [];
+        const byId = new Map(posts.map((post) => [post.id, post]));
+        nodes = pageIds.flatMap((id) => {
+          const post = byId.get(id);
+          return post ? [post] : [];
+        });
+        rankedIds = rankedIds.filter((id, index) => index >= pageIds.length || byId.has(id));
+        hasNextPage = rankedIds.length > nodes.length;
       } else {
         // Pure Chronological Stream for explicit filters (Friends, Groups, Profile, etc.)
         const posts = await context.prisma.post.findMany({
@@ -500,10 +559,10 @@ export const postResolvers = {
         currentUserId,
       );
 
+      const rankedCursor = (index: number) =>
+        `ranked:${toBase64(JSON.stringify(rankedIds!.slice(index)))}`;
       const edges = nodesWithRoles.map((post: any, index) => ({
-        cursor: rankedIds
-          ? `ranked:${toBase64(JSON.stringify(rankedIds.slice(index + 1)))}`
-          : toBase64(post.id),
+        cursor: () => rankedIds ? rankedCursor(index + 1) : toBase64(post.id),
         node: {
           ...post,
           likeCount: post._count?.likes ?? 0,
@@ -513,15 +572,13 @@ export const postResolvers = {
         },
       }));
 
-      const totalCount = await context.prisma.post.count({ where });
-
       return {
         edges,
         pageInfo: {
           hasNextPage,
           hasPreviousPage: Boolean(after),
-          startCursor: edges[0]?.cursor || null,
-          endCursor: edges[edges.length - 1]?.cursor || null,
+          startCursor: () => edges[0]?.cursor() ?? null,
+          endCursor: () => edges.at(-1)?.cursor() ?? (rankedIds?.length ? rankedCursor(0) : null),
         },
         totalCount,
       };
@@ -529,8 +586,19 @@ export const postResolvers = {
 
     post: async (_parent: unknown, args: { id: string }, context: GraphQLContext) => {
       const currentUserId = context.currentUser?.id;
-      return await PostService.getPostById(args.id, currentUserId);
+      return await PostService.getPostById(args.id, currentUserId, false);
     },
+
+    postComments: (_parent: unknown, args: CommentPageArgs & { postId: string }, context: GraphQLContext) =>
+      getCommentPage(args.postId, args, context),
+
+    pollVoters: (_parent: unknown, args: { pollId: string }, context: GraphQLContext) =>
+      context.prisma.user.findMany({
+        where: {
+          pollVotes: { some: { option: { pollId: args.pollId, poll: { post: visiblePosts(context.currentUser?.id, true) } } } },
+        },
+        select: { id: true, name: true, image: true, role: true },
+      }),
 
     trash: async (
       _parent: unknown,
@@ -752,7 +820,7 @@ export const postResolvers = {
           context.currentUser.id,
         ).catch(console.error);
       }
-      const fullUpdatedPost = await PostService.getPostById(args.id, context.currentUser.id);
+      const fullUpdatedPost = await PostService.getPostById(args.id, context.currentUser.id, false);
       return fullUpdatedPost;
     },
 
@@ -1098,7 +1166,7 @@ export const postResolvers = {
       return ['CASUAL', 'RECIPE', 'REPOST', 'POLL'].includes(pt) ? pt : 'CASUAL';
     },
     poll: async (post: any, _args: unknown, context: GraphQLContext) => {
-      if (post.poll && post.poll.options) {
+      if (Object.hasOwn(post, 'poll')) {
         return PostService.formatPoll(
           post.poll,
           context.currentUser?.id,
@@ -1111,13 +1179,7 @@ export const postResolvers = {
           post: { select: { authorId: true } },
           options: {
             include: {
-              votes: {
-                include: {
-                  user: {
-                    select: { id: true, name: true, image: true, role: true },
-                  },
-                },
-              },
+              votes: { select: { userId: true } },
             },
             orderBy: { createdAt: 'asc' },
           },
@@ -1194,6 +1256,8 @@ export const postResolvers = {
     repostCount: (post: any) => post.repostCount ?? post._count?.reposts ?? 0,
     hasLiked: (post: any) => Boolean(post.hasLiked),
     isCommentDisabled: (post: any) => Boolean(post.isCommentDisabled),
+    commentPage: (post: { id: string }, args: CommentPageArgs, context: GraphQLContext) =>
+      getCommentPage(post.id, args, context),
     comments: async (post: any, _args: unknown, context: GraphQLContext) => {
       if (post.comments && Array.isArray(post.comments)) {
         return post.comments;
@@ -1227,6 +1291,16 @@ export const postResolvers = {
     },
   },
 
+  PollOption: {
+    voters: (option: { voters: { id: string }[]; voterIds: string[] }, _args: unknown, context: GraphQLContext) => {
+      if (option.voters.length || !option.voterIds.length) return option.voters;
+      return context.prisma.user.findMany({
+        where: { id: { in: option.voterIds } },
+        select: { id: true, name: true, image: true, role: true },
+      });
+    },
+  },
+
   OriginalPost: {
     isCommentDisabled: (post: any) => Boolean(post.isCommentDisabled),
     postType: (post: any) => {
@@ -1234,7 +1308,7 @@ export const postResolvers = {
       return ['CASUAL', 'RECIPE', 'REPOST', 'POLL'].includes(pt) ? pt : 'CASUAL';
     },
     poll: async (post: any, _args: unknown, context: GraphQLContext) => {
-      if (post.poll && post.poll.options) {
+      if (Object.hasOwn(post, 'poll')) {
         return PostService.formatPoll(
           post.poll,
           context.currentUser?.id,
@@ -1247,13 +1321,7 @@ export const postResolvers = {
           post: { select: { authorId: true } },
           options: {
             include: {
-              votes: {
-                include: {
-                  user: {
-                    select: { id: true, name: true, image: true, role: true },
-                  },
-                },
-              },
+              votes: { select: { userId: true } },
             },
             orderBy: { createdAt: 'asc' },
           },

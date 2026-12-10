@@ -211,7 +211,7 @@ const getFeed = async (query: GetFeedParams, currentUserId?: string) => {
     where.audience = 'PUBLIC';
   }
 
-  where.AND = [...(where.AND || []), groupPostAccess(currentUserId)];
+  where.AND = [...(where.AND || []), groupPostAccess(currentUserId, Boolean(groupId))];
 
   const [posts, total] = await Promise.all([
     prisma.post.findMany({
@@ -296,7 +296,7 @@ const getFeed = async (query: GetFeedParams, currentUserId?: string) => {
   return { meta, data: formattedPosts };
 };
 
-const getPostById = async (id: string, currentUserId?: string) => {
+const getPostById = async (id: string, currentUserId?: string, includeComments = true) => {
   const post = await prisma.post.findFirst({
     where: { id, ...visiblePosts(currentUserId, true) },
     include: {
@@ -333,7 +333,7 @@ const getPostById = async (id: string, currentUserId?: string) => {
           },
         },
       },
-      comments: {
+      comments: includeComments ? {
         where: { parentId: null },
         orderBy: { createdAt: 'desc' },
         include: {
@@ -375,17 +375,15 @@ const getPostById = async (id: string, currentUserId?: string) => {
             orderBy: { createdAt: 'asc' },
           },
         },
-      },
+      } : false,
       poll: {
         include: {
           post: { select: { authorId: true } },
           options: {
             include: {
-              votes: {
-                include: {
-                  user: { select: { id: true, name: true, image: true, role: true } },
-                },
-              },
+              votes: includeComments
+                ? { include: { user: { select: { id: true, name: true, image: true, role: true } } } }
+                : { select: { userId: true } },
             },
             orderBy: { createdAt: 'asc' },
           },
@@ -1008,13 +1006,7 @@ const getPollById = async (pollId: string, currentUserId?: string) => {
       post: { select: { authorId: true } },
       options: {
         include: {
-          votes: {
-            include: {
-              user: {
-                select: { id: true, name: true, image: true, role: true },
-              },
-            },
-          },
+          votes: { select: { userId: true } },
         },
         orderBy: { createdAt: 'asc' },
       },

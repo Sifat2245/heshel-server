@@ -1,5 +1,5 @@
 import type { GraphQLContext } from '../../../graphql/graphql.types.js';
-import { GroupService } from '../group.service.js';
+import { GroupService, type GroupMembersPageArgs } from '../group.service.js';
 
 export const groupResolvers = {
   Query: {
@@ -18,18 +18,21 @@ export const groupResolvers = {
 
     group: async (
       _parent: unknown,
-      args: { slug: string },
+      args: { slug: string; memberLimit?: number },
       context: GraphQLContext
     ) => {
       const currentUserId = context.currentUser?.id;
       const role = context.currentUser?.role;
-      const group = await GroupService.getGroupBySlug(args.slug, currentUserId, role);
+      const group = await GroupService.getGroupBySlug(args.slug, currentUserId, role, args.memberLimit);
       if (!group) return null;
       return {
         ...group,
         createdAt: group.createdAt instanceof Date ? group.createdAt.toISOString() : String(group.createdAt || ''),
       };
     },
+
+    groupMembers: (_parent: unknown, args: GroupMembersPageArgs, context: GraphQLContext) =>
+      GroupService.getMembersPage(args, context.currentUser?.id),
 
     groupJoinRequests: async (
       _parent: unknown,
@@ -384,14 +387,14 @@ export const groupResolvers = {
     owner: (g: any) => g.owner || g.createdBy || null,
     isMember: (g: any, _args: unknown, context: GraphQLContext) => {
       if (g.isMember !== undefined) return g.isMember;
+      const viewerId = context.currentUser?.id;
+      if (viewerId && (g.ownerId || g.createdById) === viewerId) return true;
       if (g.myMembership) return Boolean(g.myMembership.isApproved);
-      if (context.currentUser?.id) {
-        const effectiveOwnerId = g.ownerId || g.createdById;
-        if (effectiveOwnerId === context.currentUser.id) return true;
+      if (viewerId) {
         if (g.members && Array.isArray(g.members)) {
           return g.members.some(
             (m: any) =>
-              (m.userId === context.currentUser?.id || m.user?.id === context.currentUser?.id) &&
+              (m.userId === viewerId || m.user?.id === viewerId) &&
               m.isApproved
           );
         }

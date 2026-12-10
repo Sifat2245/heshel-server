@@ -3,6 +3,7 @@ export const groupTypeDefs = /* GraphQL */ `
     id: ID!
     name: String!
     image: String
+    username: String
   }
 
   type GroupMember {
@@ -11,6 +12,19 @@ export const groupTypeDefs = /* GraphQL */ `
     user: GroupMemberUser
     role: String!
     isApproved: Boolean!
+  }
+
+  enum GroupMemberRoleFilter {
+    ADMIN
+    MODERATOR
+  }
+
+  type GroupMembersPage {
+    nodes: [GroupMember!]!
+    endCursor: ID
+    totalCount: Int
+    adminsCount: Int
+    moderatorsCount: Int
   }
 
   type GroupPendingInviteSummary {
@@ -133,7 +147,8 @@ export const groupTypeDefs = /* GraphQL */ `
 
   type Query {
     groups(search: String, myGroups: Boolean): [Group!]!
-    group(slug: String!): Group
+    group(slug: String!, memberLimit: Int): Group
+    groupMembers(groupId: ID!, first: Int, after: ID, search: String, role: GroupMemberRoleFilter): GroupMembersPage!
     groupJoinRequests(groupId: ID!): [GroupJoinRequestItem!]!
     groupPendingInvitations(groupId: ID!): [GroupPendingInvitationItem!]!
     groupInvitePreview(slug: String!, token: String!): GroupInvitePreview!

@@ -1,6 +1,8 @@
+import type { Prisma } from '@prisma/client';
 import crypto from 'node:crypto';
 import prisma from '../../lib/prisma.js';
 import slugify from 'slugify';
+import { groupAdminWhere, groupOwnerWhere } from './group-visibility.js';
 import { NotificationService } from '../notifications/notification.service.js';
 
 const db = prisma as any;
@@ -162,9 +164,24 @@ const createGroup = async (userId: string, data: CreateGroupInput) => {
 };
 
 const getGroups = async (search?: string, myGroups?: boolean, currentUserId?: string) => {
-  const andConditions: any[] = [
-    { status: { in: ['ACTIVE', 'PAUSED'] } },
-  ];
+  if (myGroups && !currentUserId) return [];
+
+  const activeOrPaused: Prisma.GroupWhereInput = { status: { in: ['ACTIVE', 'PAUSED'] } };
+  const membership: Prisma.GroupWhereInput[] = currentUserId ? [
+    groupOwnerWhere(currentUserId),
+    { members: { some: { userId: currentUserId, isApproved: true } } },
+  ] : [];
+  const andConditions: Prisma.GroupWhereInput[] = [];
+  if (myGroups && currentUserId) {
+    andConditions.push({
+      OR: [
+        { ...activeOrPaused, OR: membership },
+        { status: 'ARCHIVED', ...groupAdminWhere(currentUserId) },
+      ],
+    });
+  } else {
+    andConditions.push(activeOrPaused, { OR: [{ discoverability: 'VISIBLE' }, ...membership] });
+  }
 
   if (search) {
     andConditions.push({
@@ -175,44 +192,11 @@ const getGroups = async (search?: string, myGroups?: boolean, currentUserId?: st
     });
   }
 
-  if (myGroups && currentUserId) {
-    andConditions.push({
-      OR: [
-        { ownerId: currentUserId },
-        { createdById: currentUserId },
-        {
-          members: {
-            some: {
-              userId: currentUserId,
-              isApproved: true,
-            },
-          },
-        },
-      ],
-    });
-  } else {
-    andConditions.push({
-      OR: [
-        { discoverability: 'VISIBLE' },
-        ...(currentUserId
-          ? [
-              { ownerId: currentUserId },
-              {
-                members: {
-                  some: { userId: currentUserId, isApproved: true },
-                },
-              },
-            ]
-          : []),
-      ],
-    });
-  }
-
   const where = { AND: andConditions };
 
   const groups = await prisma.group.findMany({
     where,
-    orderBy: { createdAt: 'desc' },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     include: {
       _count: {
         select: {
@@ -245,7 +229,12 @@ const getGroups = async (search?: string, myGroups?: boolean, currentUserId?: st
   }));
 };
 
-const getGroupBySlug = async (slug: string, currentUserId?: string, _currentUserRole?: string) => {
+const getGroupBySlug = async (
+  slug: string,
+  currentUserId?: string,
+  _currentUserRole?: string,
+  memberLimit = 100,
+) => {
   const group = await prisma.group.findUnique({
     where: { slug },
     include: {
@@ -257,7 +246,8 @@ const getGroupBySlug = async (slug: string, currentUserId?: string, _currentUser
       },
       members: {
         where: { isApproved: true },
-        take: 100,
+        take: Math.max(1, Math.min(100, memberLimit)),
+        orderBy: { id: 'asc' },
         include: {
           user: { select: { id: true, name: true, image: true, role: true } },
         },
@@ -357,6 +347,77 @@ const getGroupBySlug = async (slug: string, currentUserId?: string, _currentUser
     canModerate: isGroupStaff,
     pendingRequestsCount,
     pendingPostsCount,
+  };
+};
+
+export interface GroupMembersPageArgs {
+  groupId: string;
+  first?: number;
+  after?: string;
+  search?: string;
+  role?: 'ADMIN' | 'MODERATOR';
+}
+
+const getMembersPage = async (args: GroupMembersPageArgs, viewerId?: string) => {
+  const group = await prisma.group.findUnique({
+    where: { id: args.groupId },
+    select: {
+      createdById: true, ownerId: true, privacy: true, status: true,
+      members: viewerId ? { where: { userId: viewerId, isApproved: true }, select: { role: true } } : false,
+    },
+  });
+  const empty = { nodes: [], endCursor: null, totalCount: 0, adminsCount: 0, moderatorsCount: 0 };
+  if (!group || group.status === 'DELETED') return empty;
+  const isOwner = Boolean(viewerId && (group.ownerId || group.createdById) === viewerId);
+  const membership = group.members?.[0];
+  if (group.status === 'ARCHIVED' && !isOwner && membership?.role !== 'ADMIN') return empty;
+  if (group.privacy !== 'PUBLIC' && !isOwner && !membership) return empty;
+
+  const all: Prisma.GroupMemberWhereInput = { groupId: args.groupId, isApproved: true };
+  const admin: Prisma.GroupMemberWhereInput = group.createdById
+    ? { OR: [{ role: 'ADMIN' }, { userId: group.createdById }] }
+    : { role: 'ADMIN' };
+  const moderator: Prisma.GroupMemberWhereInput = {
+    role: 'MODERATOR',
+    ...(group.createdById ? { userId: { not: group.createdById } } : {}),
+  };
+  const search = args.search?.trim();
+  const limit = Math.max(1, Math.min(50, args.first ?? 25));
+  const rows = await prisma.groupMember.findMany({
+    where: {
+      AND: [
+        all,
+        ...(args.role ? [args.role === 'ADMIN' ? admin : moderator] : []),
+        ...(args.after ? [{ id: { gt: args.after } }] : []),
+        ...(search ? [{
+          user: { OR: [
+            { name: { contains: search, mode: 'insensitive' as const } },
+            { profile: { username: { contains: search, mode: 'insensitive' as const } } },
+          ] },
+        }] : []),
+      ],
+    },
+    orderBy: { id: 'asc' },
+    take: limit + 1,
+    include: { user: { select: { id: true, name: true, image: true, profile: { select: { username: true } } } } },
+  });
+  const nodes = rows.slice(0, limit);
+  let counts = {};
+  if (!args.after) {
+    const [totalCount, adminsCount, moderatorsCount] = await Promise.all([
+      prisma.groupMember.count({ where: all }),
+      prisma.groupMember.count({ where: { AND: [all, admin] } }),
+      prisma.groupMember.count({ where: { AND: [all, moderator] } }),
+    ]);
+    counts = { totalCount, adminsCount, moderatorsCount };
+  }
+  return {
+    ...counts,
+    nodes: nodes.map(({ user, ...member }) => ({
+      ...member,
+      user: { id: user.id, name: user.name, image: user.image, username: user.profile?.username },
+    })),
+    endCursor: rows.length > limit ? nodes.at(-1)?.id : null,
   };
 };
 
@@ -1441,6 +1502,7 @@ export const GroupService = {
   createGroup,
   getGroups,
   getGroupBySlug,
+  getMembersPage,
   joinGroup,
   leaveGroup,
   handleJoinRequest,

@@ -142,11 +142,18 @@ export const postTypeDefs = /* GraphQL */ `
     repostCount: Int
     hasLiked: Boolean
     isCommentDisabled: Boolean
+    commentPage(first: Int, after: ID, focusCommentId: ID): PostCommentPage
     comments: [PostComment!]
     daysRemaining: Int
     deletedAt: String
     createdAt: String!
     updatedAt: String
+  }
+
+  type PostCommentPage {
+    nodes: [PostComment!]!
+    focusedThread: PostComment
+    endCursor: ID
   }
 
   type PostEdge {
@@ -233,6 +240,8 @@ export const postTypeDefs = /* GraphQL */ `
     ): PostConnection!
 
     post(id: ID!): Post
+    pollVoters(pollId: ID!): [PostAuthor!]!
+    postComments(postId: ID!, first: Int, after: ID, focusCommentId: ID): PostCommentPage!
 
     trash(
       first: Int
