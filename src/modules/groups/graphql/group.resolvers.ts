@@ -6,8 +6,8 @@ import { listGroupBans, unbanGroupMember } from '../group-ban.service.js';
 import { setGroupPostFeatured } from '../group-featured.service.js';
 import { listGroupPostReports, resolveGroupPostReport, submitGroupPostReport, type GroupReportAction } from '../group-report.service.js';
 import { GroupService, type GroupMembersPageArgs } from '../group.service.js';
-import { listPendingGroupPosts, reviewGroupPost } from '../group-post-review.service.js';
-import { actOnGroupChallenge, listGroupChallenges, saveGroupChallenge, type ChallengeAction, type ChallengeInput } from '../group-challenge.service.js';
+import { listPendingGroupPosts, reviewGroupPost, withdrawPendingGroupPost } from '../group-post-review.service.js';
+import { actOnGroupChallenge, listGroupChallenges, pageGroupChallenges, removeGroupChallengeEntry, saveGroupChallenge, type ChallengeAction, type ChallengeFilter, type ChallengeInput } from '../group-challenge.service.js';
 
 export const groupResolvers = {
   Query: {
@@ -21,9 +21,15 @@ export const groupResolvers = {
     },
     groupChallenges: (_parent: unknown, args: { groupId: string }, context: GraphQLContext) =>
       listGroupChallenges(args.groupId, context.currentUser?.id),
+    groupChallengePage: (_parent: unknown, args: { groupId: string; filter?: ChallengeFilter; after?: string }, context: GraphQLContext) =>
+      pageGroupChallenges(args.groupId, context.currentUser?.id, args.filter, args.after),
     groupPendingPosts: (_parent: unknown, args: { groupId: string; after?: string }, context: GraphQLContext) => {
       if (!context.currentUser) throw new Error('Authentication required.');
       return listPendingGroupPosts(context.currentUser.id, args.groupId, args.after);
+    },
+    myPendingGroupPosts: (_parent: unknown, args: { groupId: string; after?: string }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return listPendingGroupPosts(context.currentUser.id, args.groupId, args.after, true);
     },
     groups: async (
       _parent: unknown,
@@ -154,9 +160,17 @@ export const groupResolvers = {
       if (!context.currentUser) throw new Error('Authentication required.');
       return actOnGroupChallenge(context.currentUser.id, args.groupId, args.challengeId, args.action, args.recipeId);
     },
-    reviewGroupPost: (_parent: unknown, args: { groupId: string; postId: string; decision: 'APPROVE' | 'REJECT' }, context: GraphQLContext) => {
+    removeGroupChallengeEntry: (_parent: unknown, args: { groupId: string; challengeId: string; entryId: string }, context: GraphQLContext) => {
       if (!context.currentUser) throw new Error('Authentication required.');
-      return reviewGroupPost(context.currentUser.id, args.groupId, args.postId, args.decision);
+      return removeGroupChallengeEntry(context.currentUser.id, args.groupId, args.challengeId, args.entryId);
+    },
+    reviewGroupPost: (_parent: unknown, args: { groupId: string; postId: string; decision: 'APPROVE' | 'REJECT'; reviewToken?: string }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return reviewGroupPost(context.currentUser.id, args.groupId, args.postId, args.decision, args.reviewToken);
+    },
+    withdrawPendingGroupPost: (_parent: unknown, args: { groupId: string; postId: string; reviewToken: string }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return withdrawPendingGroupPost(context.currentUser.id, args.groupId, args.postId, args.reviewToken);
     },
     createGroup: async (
       _parent: unknown,

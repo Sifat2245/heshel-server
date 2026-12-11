@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { visiblePosts } from '../posts/post-visibility.js';
 import { groupStaffWhere } from '../groups/group-visibility.js';
+import { pendingGroupPost } from '../groups/group-post-review-policy.js';
 import prisma from '../../lib/prisma.js';
 import { emitToUser } from '../../realtime/socket.js';
 
@@ -120,8 +121,7 @@ const notificationInclude = {
 };
 
 const pendingReviewVisibility = (userId: string): Prisma.PostWhereInput => ({
-  status: 'PENDING_APPROVAL',
-  deletedAt: null,
+  ...pendingGroupPost,
   group: { status: { in: ['ACTIVE', 'PAUSED'] }, ...groupStaffWhere(userId) },
 });
 
@@ -578,7 +578,10 @@ const notifyGroupPostReportOutcome = async (
   })));
 };
 
-const notifyGroupPostPending = async (post: ReviewPost, group: ReviewGroup) => {
+const postReviewKey = (postId: string, revisionId?: string) =>
+  `${postId}${revisionId ? `:${revisionId}` : ''}`;
+
+const notifyGroupPostPending = async (post: ReviewPost, group: ReviewGroup, revisionId?: string) => {
   const row = await prisma.group.findUnique({
     where: { id: group.id },
     select: {
@@ -595,8 +598,8 @@ const notifyGroupPostPending = async (post: ReviewPost, group: ReviewGroup) => {
     recipientId,
     actorId: post.authorId,
     type: 'GROUP_POST_REVIEW',
-    aggregateKey: `GROUP_POST_REVIEW:${post.id}`,
-    message: `submitted a post for review in ${group.name}.`,
+    aggregateKey: `GROUP_POST_REVIEW:${postReviewKey(post.id, revisionId)}`,
+    message: `submitted ${revisionId ? 'an edited post' : 'a post'} for review in ${group.name}.`,
     link: `/group/${group.slug}/manage/pending-posts`,
     iconType: 'INVITE',
     groupId: group.id,
@@ -604,20 +607,25 @@ const notifyGroupPostPending = async (post: ReviewPost, group: ReviewGroup) => {
   })));
 };
 
-const resolveGroupPostReview = async (post: ReviewPost, group: ReviewGroup, decision: 'APPROVE' | 'REJECT') => {
+const dismissGroupPostReview = async (postId: string, groupId: string, revisionId?: string) => {
   const now = new Date();
   const rows = await prisma.notification.updateManyAndReturn({
-    where: { postId: post.id, type: 'GROUP_POST_REVIEW', dismissedAt: null },
+    where: { postId, type: 'GROUP_POST_REVIEW', aggregateKey: `GROUP_POST_REVIEW:${postReviewKey(postId, revisionId)}`, dismissedAt: null },
     data: { dismissedAt: now, readAt: now },
     select: { id: true, recipientId: true },
   });
-  for (const row of rows) emitToUser(row.recipientId, 'notification:dismissed', { id: row.id });
+  for (const row of rows) {
+    emitToUser(row.recipientId, 'notification:dismissed', { id: row.id, groupId });
+  }
+};
 
+const resolveGroupPostReview = async (post: ReviewPost, group: ReviewGroup, decision: 'APPROVE' | 'REJECT', revisionId?: string) => {
+  await dismissGroupPostReview(post.id, group.id, revisionId);
   await createAndEmit({
     recipientId: post.authorId,
     type: 'SYSTEM',
-    aggregateKey: `GROUP_POST_DECISION:${post.id}`,
-    message: `Your post in ${group.name} was ${decision === 'APPROVE' ? 'approved' : 'declined'}.`,
+    aggregateKey: `GROUP_POST_DECISION:${postReviewKey(post.id, revisionId)}`,
+    message: `Your ${revisionId ? 'post edit' : 'post'} in ${group.name} was ${decision === 'APPROVE' ? 'approved' : 'declined'}.`,
     link: decision === 'APPROVE' ? `/post/${post.id}` : undefined,
     iconType: 'INVITE',
     groupId: group.id,
@@ -1022,6 +1030,7 @@ export const NotificationService = {
   notifyGroupPostReport,
   notifyGroupPostReportOutcome,
   resolveGroupPostReview,
+  dismissGroupPostReview,
   notifyPostLike,
   handlePostUnlike,
   removeLikeActor,

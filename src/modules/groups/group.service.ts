@@ -7,6 +7,8 @@ import { NotificationService } from '../notifications/notification.service.js';
 import { getGroupRules, validateGroupRulesAcceptance, type GroupRulesAcceptance } from './group-rules.service.js';
 import { inviteGroupLeadership } from './group-leadership.service.js';
 import { assertNotGroupBanned, canRestrictMember, isGroupBanned } from './group-ban.service.js';
+import { withdrawFromGroupChallenges } from './group-challenge.service.js';
+import { pendingGroupPost } from './group-post-review-policy.js';
 
 const db = prisma as any;
 
@@ -322,23 +324,19 @@ const getGroupBySlug = async (
     return null;
   }
 
-  let pendingRequestsCount = 0;
-  let pendingPostsCount = 0;
-  let bannedMembersCount = 0;
-  let pendingGroupReportsCount = 0;
-
-  if (isGroupStaff) {
-    [pendingRequestsCount, pendingPostsCount, bannedMembersCount, pendingGroupReportsCount] = await Promise.all([
-      prisma.groupMember.count({
+  const canSeeStaffCounts = isGroupStaff && !isBannedFromGroup;
+  const canSeeOwnPendingPosts = Boolean(currentUserId && !isBannedFromGroup && (isOwner || myMembership?.isApproved));
+  const pendingPostsWhere = { groupId: group.id, ...pendingGroupPost };
+  const [pendingRequestsCount, pendingPostsCount, bannedMembersCount, pendingGroupReportsCount, myPendingPostsCount] =
+    await Promise.all([
+      canSeeStaffCounts ? prisma.groupMember.count({
         where: { groupId: group.id, isApproved: false },
-      }),
-      prisma.post.count({
-        where: { groupId: group.id, status: 'PENDING_APPROVAL', deletedAt: null },
-      }),
-      prisma.groupBan.count({ where: { groupId: group.id } }),
-      prisma.groupPostReport.count({ where: { groupId: group.id, status: 'PENDING' } }),
+      }) : 0,
+      canSeeStaffCounts ? prisma.post.count({ where: pendingPostsWhere }) : 0,
+      canSeeStaffCounts ? prisma.groupBan.count({ where: { groupId: group.id } }) : 0,
+      canSeeStaffCounts ? prisma.groupPostReport.count({ where: { groupId: group.id, status: 'PENDING' } }) : 0,
+      canSeeOwnPendingPosts ? prisma.post.count({ where: { ...pendingPostsWhere, authorId: currentUserId } }) : 0,
     ]);
-  }
 
   const canViewMembers = !isBannedFromGroup && ((group.privacy === 'PUBLIC' && group.discoverability === 'VISIBLE') ||
     Boolean(myMembership?.isApproved) || isOwner);
@@ -375,6 +373,7 @@ const getGroupBySlug = async (
     canModerate: isGroupStaff,
     pendingRequestsCount,
     pendingPostsCount,
+    myPendingPostsCount,
     bannedMembersCount,
     pendingGroupReportsCount,
     isBannedFromGroup,
@@ -515,6 +514,7 @@ const leaveGroup = async (userId: string, groupIdOrSlug: string) => {
     if (getEffectiveOwnerId(current) === userId) {
       throw new Error('Transfer ownership before leaving the group.');
     }
+    await withdrawFromGroupChallenges(tx, group.id, userId);
     await tx.groupMember.deleteMany({ where: { groupId: group.id, userId } });
   });
 
@@ -648,6 +648,7 @@ const removeOrBanMember = async (
       throw new Error('Your group role does not allow you to remove or ban this member.');
     }
 
+    await withdrawFromGroupChallenges(tx, groupId, targetMember.userId, callerUserId);
     await tx.groupMember.delete({ where: { id: memberId } });
     if (!ban) return [];
 

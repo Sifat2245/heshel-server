@@ -114,6 +114,7 @@ export const postTypeDefs = /* GraphQL */ `
   }
 
   type Post {
+    hasPendingEdit: Boolean
     id: ID!
     authorId: String!
     author: PostAuthor
@@ -214,6 +215,7 @@ export const postTypeDefs = /* GraphQL */ `
   }
 
   input UpdatePostInput {
+    reviewToken: String
     caption: String
     mentionedUserIds: [ID!]
     taggedUserIds: [ID!]

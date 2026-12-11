@@ -1,4 +1,6 @@
-import type { Prisma } from '@prisma/client';
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { Prisma, type Post } from '@prisma/client';
 import { groupPostAccess, visiblePosts } from './post-visibility.js';
 import prisma from '../../lib/prisma.js';
 import { paginationUtils } from '../../shared/pagination/pagination.js';
@@ -1018,10 +1020,7 @@ const withLockedPoll = async <T>(
   pollId: string,
   change: (tx: Prisma.TransactionClient) => Promise<T>,
 ) => prisma.$transaction(async (tx) => {
-  const rows = await tx.$queryRaw<{ id: string }[]>`
-    SELECT id FROM "Poll" WHERE id = ${pollId} FOR UPDATE
-  `;
-  if (!rows.length) throw new Error('Poll not found.');
+  await lockPoll(tx, pollId);
   return change(tx);
 });
 
@@ -1086,69 +1085,203 @@ const togglePollStatus = async (userId: string, userRole: string, pollId: string
   return getPollById(pollId, userId);
 };
 
-const updatePoll = async (
-  userId: string,
-  userRole: string,
-  pollId: string,
-  input: {
-    question?: string;
-    options?: string[];
-    multiple?: boolean;
-    closed?: boolean;
-    expiresAt?: string | null;
-  },
-) => {
-  await withLockedPoll(pollId, async (tx) => {
-    const poll = await tx.poll.findUniqueOrThrow({
-      where: { id: pollId },
+export interface PollEditInput {
+  question?: string;
+  options?: string[];
+  multiple?: boolean;
+  closed?: boolean;
+  expiresAt?: string | null;
+}
+
+async function lockPoll(tx: Prisma.TransactionClient, pollId: string) {
+  const rows = await tx.$queryRaw<{ id: string }[]>`
+    SELECT id FROM "Poll" WHERE id = ${pollId} FOR UPDATE
+  `;
+  if (!rows.length) throw new Error('Poll not found.');
+}
+
+async function preparePollEdit(tx: Prisma.TransactionClient, pollId: string, input: PollEditInput) {
+  await lockPoll(tx, pollId);
+  const poll = await tx.poll.findUniqueOrThrow({
+    where: { id: pollId },
+    include: { options: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] } },
+  });
+  const question = input.question?.trim() ?? poll.question;
+  if (question.length < 8 || question.length > 200) {
+    throw new Error('Write a question between 8 and 200 characters.');
+  }
+  const options = input.options?.map((option) => option.trim()).filter(Boolean);
+  if (options && (options.length < 2 || options.length > 6)) {
+    throw new Error('Add between two and six answers.');
+  }
+  if (options && new Set(options.map((option) => option.toLowerCase())).size !== options.length) {
+    throw new Error('Each answer needs to be different.');
+  }
+
+  // Older options may share a creation timestamp. Compare their text to
+  // recognize a round trip from the existing editor without replacing IDs.
+  const optionsChanged = Boolean(options && (options.length !== poll.options.length
+    || options.some((text) => !poll.options.some((option) => option.text === text))));
+  const multiple = input.multiple ?? poll.multiple;
+  if (poll.firstVotedAt && (optionsChanged || question !== poll.question || multiple !== poll.multiple)) {
+    throw new Error('The question, answers, and voting mode are locked after the first vote.');
+  }
+
+  const expiresAt = input.expiresAt === undefined ? poll.expiresAt : input.expiresAt ? new Date(input.expiresAt) : null;
+  if (expiresAt && !Number.isFinite(expiresAt.getTime())) throw new Error('Choose a valid closing time.');
+  const closed = input.closed ?? poll.closed;
+  const changed = optionsChanged || question !== poll.question || multiple !== poll.multiple ||
+    closed !== poll.closed || expiresAt?.getTime() !== poll.expiresAt?.getTime();
+  return { pollId, options: optionsChanged ? options : undefined, question, multiple, closed, expiresAt, changed };
+}
+
+async function applyPollEdit(tx: Prisma.TransactionClient, plan: Awaited<ReturnType<typeof preparePollEdit>>) {
+  const { pollId, options, question, multiple, closed, expiresAt, changed } = plan;
+  if (!changed) return;
+  if (options) {
+    await tx.pollOption.deleteMany({ where: { pollId } });
+    await tx.pollOption.createMany({ data: options.map((text) => ({ pollId, text })) });
+  }
+  await tx.poll.update({ where: { id: pollId }, data: { question, multiple, closed, expiresAt } });
+}
+
+export type PostEditContent = Partial<Pick<Post,
+  'caption' | 'mentionedUserIds' | 'taggedUserIds' | 'title' | 'audience' | 'image' | 'images' |
+  'ingredients' | 'instructions' | 'preparationTime' | 'servings' | 'cuisine'
+>> & { poll?: PollEditInput };
+
+type PostEditInput = PostEditContent & { reviewToken?: string | null };
+
+export async function applyPostEdit(tx: Prisma.TransactionClient, id: string, content: PostEditContent) {
+  const { poll, ingredients, instructions, ...fields } = content;
+  if (poll) {
+    const current = await tx.poll.findUnique({ where: { postId: id }, select: { id: true } });
+    if (!current) throw new Error('This post no longer has a poll.');
+    await applyPollEdit(tx, await preparePollEdit(tx, current.id, poll));
+  }
+  return tx.post.update({
+    where: { id },
+    data: {
+      ...fields,
+      ingredients: ingredients === null ? Prisma.DbNull : ingredients,
+      instructions: instructions === null ? Prisma.DbNull : instructions,
+    },
+  });
+}
+
+const updatePost = async (userId: string, userRole: string, id: string, input: PostEditInput) => {
+  const saved = await prisma.$transaction(async (tx) => {
+    const identity = await tx.post.findUnique({ where: { id }, select: { groupId: true } });
+    if (!identity) throw new Error('Post not found.');
+    if (identity.groupId) await lockGroupRow(tx, identity.groupId);
+    await tx.$queryRaw`SELECT id FROM "Post" WHERE id = ${id} FOR UPDATE`;
+    const post = await tx.post.findUnique({
+      where: { id, deletedAt: null },
       include: {
-        post: { select: { authorId: true, groupId: true } },
-        options: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
+        group: { select: { id: true, name: true, slug: true, ownerId: true, createdById: true, status: true, requiresPostApproval: true } },
+        groupPostRevision: true,
+        poll: { select: { id: true } },
       },
     });
-    if (poll.post.authorId !== userId && !['ADMIN', 'MODERATOR'].includes(userRole)) {
-      throw new Error('Only the author can update this poll.');
-    }
-    if (poll.post.groupId) await assertNotGroupBanned(poll.post.groupId, userId, tx);
-
-    const question = input.question?.trim() ?? poll.question;
-    if (question.length < 8 || question.length > 200) {
-      throw new Error('Write a question between 8 and 200 characters.');
-    }
-    const options = input.options?.map((option) => option.trim()).filter(Boolean);
-    if (options && (options.length < 2 || options.length > 6)) {
-      throw new Error('Add between two and six answers.');
-    }
-    if (options && new Set(options.map((option) => option.toLowerCase())).size !== options.length) {
-      throw new Error('Each answer needs to be different.');
-    }
-
-    // Older options may share a creation timestamp. Compare their text to
-    // recognize a round trip from the existing editor without replacing IDs.
-    const optionsChanged = Boolean(options && (options.length !== poll.options.length
-      || options.some((text) => !poll.options.some((option) => option.text === text))));
-    const multiple = input.multiple ?? poll.multiple;
-    if (poll.firstVotedAt && (optionsChanged || question !== poll.question || multiple !== poll.multiple)) {
-      throw new Error('The question, answers, and voting mode are locked after the first vote.');
+    if (!post) throw new Error('Post not found.');
+    if (post.authorId !== userId && userRole !== 'ADMIN') throw new Error('Not authorized to edit this post.');
+    const group = post.group;
+    let needsReview = false;
+    if (group) {
+      await assertNotGroupBanned(group.id, userId, tx);
+      if (group.status !== 'ACTIVE' && group.status !== 'PAUSED') throw new Error('This group is closed to edits.');
+      const member = await tx.groupMember.findUnique({
+        where: { groupId_userId: { groupId: group.id, userId } },
+      });
+      const isOwner = (group.ownerId ?? group.createdById) === userId;
+      if (!isOwner && !member?.isApproved) throw new Error('An active group membership is required to edit this post.');
+      needsReview = post.status === 'PUBLISHED' && (
+        post.submittedForApprovalAt !== null || (group.requiresPostApproval && !isOwner && member?.role === 'MEMBER')
+      );
     }
 
-    if (optionsChanged && options) {
-      await tx.pollOption.deleteMany({ where: { pollId } });
-      await tx.pollOption.createMany({ data: options.map((text) => ({ pollId, text })) });
+    const revision = post.groupPostRevision;
+    const token = revision?.reviewToken ?? (post.status === 'PENDING_APPROVAL' ? post.updatedAt.toISOString() : null);
+    if ((revision || input.reviewToken) && input.reviewToken !== token) {
+      throw new Error('This submission changed. Open Pending posts to edit the latest version.');
     }
-    await tx.poll.update({
-      where: { id: pollId },
-      data: {
-        question,
-        multiple,
-        closed: input.closed,
-        expiresAt: input.expiresAt === undefined
-          ? undefined
-          : input.expiresAt ? new Date(input.expiresAt) : null,
-      },
-    });
+    const draft = (revision?.content ?? {}) as PostEditContent;
+    const { reviewToken: _token, poll, ...requested } = input;
+    const fields = { ...requested };
+    if (fields.caption !== undefined || fields.mentionedUserIds) {
+      const currentCaption = draft.caption !== undefined ? draft.caption : post.caption;
+      fields.mentionedUserIds = await NotificationService.resolveMentionedUserIdsFromContent(
+        (fields.caption !== undefined ? fields.caption : currentCaption) ?? '',
+        fields.mentionedUserIds ?? draft.mentionedUserIds ?? post.mentionedUserIds,
+        post.authorId,
+      );
+    }
+    if (fields.taggedUserIds) {
+      fields.taggedUserIds = await NotificationService.resolveTaggedUserIds(fields.taggedUserIds, post.authorId);
+    }
+    if (fields.images !== undefined) {
+      fields.images = fields.images ?? [];
+      fields.image = fields.images[0] ?? null;
+    } else if (fields.image && !(draft.images ?? post.images).length) {
+      fields.images = [fields.image];
+    }
+    const base = { ...post, ...draft };
+    const patch = Object.fromEntries(Object.entries(fields).filter(([field, value]) =>
+      value !== undefined && !isDeepStrictEqual(value, base[field as keyof typeof base]),
+    )) as PostEditContent;
+    if (poll && post.poll) {
+      const plan = await preparePollEdit(tx, post.poll.id, { ...draft.poll, ...poll });
+      if (plan.changed) patch.poll = { ...draft.poll, ...poll };
+      else if (draft.poll) {
+        // The member reverted the poll to its published version.
+        delete draft.poll;
+        patch.poll = {};
+      }
+    }
+    if (Object.keys(patch).length === 0) return { post, group, pendingEdit: Boolean(revision) };
+
+    if (needsReview || revision) {
+      const content = { ...draft, ...patch } as Prisma.InputJsonObject;
+      const savedRevision = await tx.groupPostRevision.upsert({
+        where: { postId: id },
+        create: { postId: id, content, reviewToken: randomUUID() },
+        update: { content, reviewToken: randomUUID() },
+        select: { id: true },
+      });
+      return { post, group, pendingEdit: true, newRevisionId: revision ? undefined : savedRevision.id };
+    }
+    const updated = await applyPostEdit(tx, id, patch);
+    return {
+      post: updated, group, pendingEdit: false,
+      previousMentions: [post.mentionedUserIds, post.taggedUserIds].flat(),
+    };
   });
 
+  if (saved.newRevisionId && saved.group) {
+    await NotificationService.notifyGroupPostPending(saved.post, saved.group, saved.newRevisionId).catch(console.error);
+  }
+  if (saved.previousMentions && saved.post.status === 'PUBLISHED') {
+    await NotificationService.notifyPostMentions(saved.post, saved.previousMentions, userId).catch(console.error);
+  }
+  return { ...await getPostById(id, userId, false), hasPendingEdit: saved.pendingEdit };
+};
+
+const updatePoll = async (userId: string, userRole: string, pollId: string, input: PollEditInput) => {
+  const poll = await prisma.poll.findUniqueOrThrow({
+    where: { id: pollId },
+    select: { postId: true, post: { select: { authorId: true, groupId: true } } },
+  });
+  if (poll.post.authorId !== userId && !['ADMIN', 'MODERATOR'].includes(userRole)) {
+    throw new Error('Only the author can update this poll.');
+  }
+  if (poll.post.groupId) {
+    await updatePost(userId, userRole, poll.postId, { poll: input });
+  } else {
+    await prisma.$transaction(async (tx) => {
+      const plan = await preparePollEdit(tx, pollId, input);
+      await applyPollEdit(tx, plan);
+    });
+  }
   return getPollById(pollId, userId);
 };
 
@@ -1180,6 +1313,7 @@ export const PostService = {
   attachAuthorGroupRoles,
   getFeed,
   getPostById,
+  updatePost,
   createPost,
   repostPost,
   toggleLike,

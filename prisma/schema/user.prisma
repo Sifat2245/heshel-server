@@ -38,6 +38,7 @@ model User {
   groupLeadershipInvitations GroupLeadershipInvitation[]
   groupChallenges GroupChallenge[]
   challengeParticipations GroupChallengeParticipant[]
+  endedChallengeEntries GroupChallengeEntry[] @relation("GroupChallengeEntryEndedBy")
   reportsFiled  Report[]      @relation("Reporter")
   groupPostReportsFiled GroupPostReport[] @relation("GroupPostReportsFiled")
   groupPostReportsReviewed GroupPostReport[] @relation("GroupPostReportsReviewed")

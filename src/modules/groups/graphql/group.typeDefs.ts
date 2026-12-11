@@ -86,6 +86,7 @@ export const groupTypeDefs = /* GraphQL */ `
     canModerate: Boolean
     pendingRequestsCount: Int
     pendingPostsCount: Int
+    myPendingPostsCount: Int
     bannedMembersCount: Int
     pendingGroupReportsCount: Int
     isBannedFromGroup: Boolean
@@ -195,7 +196,7 @@ export const groupTypeDefs = /* GraphQL */ `
   }
 
   type PendingGroupPostPollOption { text: String! }
-  type PendingGroupPostPoll { question: String!, options: [PendingGroupPostPollOption!]! }
+  type PendingGroupPostPoll { question: String!, options: [PendingGroupPostPollOption!]!, multiple: Boolean!, expiresAt: String }
   type PendingGroupPost {
     id: ID!
     originalPostId: ID
@@ -206,6 +207,13 @@ export const groupTypeDefs = /* GraphQL */ `
     images: [String!]!
     ingredients: [String!]!
     instructions: [String!]!
+    preparationTime: Int
+    servings: Int
+    cuisine: String
+    mentionedUsers: [GroupMemberUser!]!
+    taggedUsers: [GroupMemberUser!]!
+    isEdit: Boolean!
+    reviewToken: String!
     createdAt: String!
     author: GroupMemberUser!
     poll: PendingGroupPostPoll
@@ -217,7 +225,7 @@ export const groupTypeDefs = /* GraphQL */ `
   enum GroupReportAction { RESOLVE DISMISS REMOVE_POST }
   enum GroupPostReviewDecision { APPROVE REJECT }
   type GroupChallengeRecipe { id: ID!, title: String, image: String }
-  type GroupChallengeEntry { userId: ID!, recipeId: ID!, recipe: GroupChallengeRecipe! }
+  type GroupChallengeEntry { id: ID!, userId: ID!, recipeId: ID!, recipe: GroupChallengeRecipe! }
   type GroupChallenge {
     id: ID!
     authorId: ID
@@ -233,10 +241,14 @@ export const groupTypeDefs = /* GraphQL */ `
   }
   input GroupChallengeInput { title: String!, description: String!, rules: String, endsAt: String }
   enum GroupChallengeAction { CLOSE REOPEN DELETE JOIN LEAVE SUBMIT_RECIPE }
+  enum GroupChallengeFilter { ALL OPEN CLOSED }
+  type GroupChallengePage { nodes: [GroupChallenge!]!, endCursor: ID }
   extend type Query {
     groupPendingPosts(groupId: ID!, after: ID): PendingGroupPostsPage!
+    myPendingGroupPosts(groupId: ID!, after: ID): PendingGroupPostsPage!
     groupPostReports(groupId: ID!, after: ID): GroupPostReportsPage!
     groupChallenges(groupId: ID!): [GroupChallenge!]!
+    groupChallengePage(groupId: ID!, filter: GroupChallengeFilter, after: ID): GroupChallengePage!
   }
 
   type Mutation {
@@ -270,12 +282,14 @@ export const groupTypeDefs = /* GraphQL */ `
     inviteGroupLeadership(groupId: ID!, userId: ID!, role: GroupLeadershipRole!): GroupLeadershipInvitation!
     respondGroupLeadershipInvitation(invitationId: ID!, action: GroupLeadershipResponse!): String!
     updateGroupLifecycle(groupId: ID!, action: String!): Group!
-    reviewGroupPost(groupId: ID!, postId: ID!, decision: GroupPostReviewDecision!): Boolean!
+    reviewGroupPost(groupId: ID!, postId: ID!, decision: GroupPostReviewDecision!, reviewToken: String): Boolean!
+    withdrawPendingGroupPost(groupId: ID!, postId: ID!, reviewToken: String!): Boolean!
     setGroupPostFeatured(groupId: ID!, postId: ID!, featured: Boolean!): String
     submitGroupPostReport(postId: ID!, reason: String!): Boolean!
     resolveGroupPostReport(groupId: ID!, reportId: ID!, action: GroupReportAction!): Boolean!
     saveGroupChallenge(groupId: ID!, challengeId: ID, input: GroupChallengeInput!): Boolean!
     actOnGroupChallenge(groupId: ID!, challengeId: ID!, action: GroupChallengeAction!, recipeId: ID): Boolean!
+    removeGroupChallengeEntry(groupId: ID!, challengeId: ID!, entryId: ID!): Boolean!
   }
 `;
 

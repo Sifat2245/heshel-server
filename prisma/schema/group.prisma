@@ -89,13 +89,33 @@ model GroupChallengeParticipant {
   challenge   GroupChallenge @relation(fields: [challengeId], references: [id], onDelete: Cascade)
   userId      String
   user        User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Legacy entry reference retained for compatibility with previous deployments.
   recipeId    String?
   recipe      Post?          @relation(fields: [recipeId], references: [id], onDelete: SetNull)
   withdrawnAt DateTime?
+  entries     GroupChallengeEntry[]
 
   @@id([challengeId, userId])
   @@index([userId])
   @@index([recipeId])
+}
+
+model GroupChallengeEntry {
+  id            String @id @default(cuid())
+  challengeId   String
+  userId        String
+  participant   GroupChallengeParticipant @relation(fields: [challengeId, userId], references: [challengeId, userId], onDelete: Cascade)
+  recipeId      String?
+  recipe        Post? @relation(fields: [recipeId], references: [id], onDelete: SetNull)
+  submittedAt   DateTime @default(now())
+  endedAt       DateTime?
+  endReason     ChallengeEntryEndReason?
+  endedById     String?
+  endedBy       User? @relation("GroupChallengeEntryEndedBy", fields: [endedById], references: [id], onDelete: SetNull)
+
+  @@index([challengeId, userId, endedAt])
+  @@index([recipeId])
+  @@index([endedById])
 }
 
 model GroupMember {

@@ -39,6 +39,12 @@ enum ChallengeCreatorPolicy {
   MEMBERS
 }
 
+enum ChallengeEntryEndReason {
+  REPLACED
+  WITHDRAWN
+  REMOVED
+}
+
 enum PostType {
   CASUAL
   RECIPE

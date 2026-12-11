@@ -27,43 +27,77 @@ const challengeGroupAccess = (viewerId?: string): Prisma.GroupWhereInput => ({
   ],
 });
 
-export async function listGroupChallenges(groupId: string, viewerId?: string) {
+export type ChallengeFilter = 'ALL' | 'OPEN' | 'CLOSED';
+
+async function findGroupChallenges(groupId: string, viewerId?: string, page?: { filter?: ChallengeFilter; after?: string | null }) {
+  const now = new Date();
+  const filter: Prisma.GroupChallengeWhereInput = page?.filter === 'OPEN'
+    ? { closed: false, OR: [{ endsAt: null }, { endsAt: { gt: now } }] }
+    : page?.filter === 'CLOSED' ? { OR: [{ closed: true }, { endsAt: { lte: now } }] } : {};
+  const [afterDate, afterId] = page?.after?.split('|') ?? [];
+  const afterCreatedAt = afterDate ? new Date(afterDate) : null;
+  if (page?.after && (!afterId || !afterCreatedAt || !Number.isFinite(afterCreatedAt.getTime()))) {
+    throw new Error('Invalid challenge page cursor.');
+  }
+  const position: Prisma.GroupChallengeWhereInput = afterCreatedAt && afterId ? {
+    OR: [{ createdAt: { lt: afterCreatedAt } }, { createdAt: afterCreatedAt, id: { lt: afterId } }],
+  } : {};
+  const limit = 10;
   const challenges = await prisma.groupChallenge.findMany({
-    where: { groupId, deletedAt: null, group: challengeGroupAccess(viewerId) },
+    where: {
+      groupId, deletedAt: null, group: challengeGroupAccess(viewerId), AND: [filter, position],
+    },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    ...(page ? { take: limit + 1 } : {}),
     include: {
       participants: {
         where: { withdrawnAt: null, user: { groupMembers: { some: { groupId, isApproved: true } } } },
         select: {
           user: { select: { id: true, name: true, image: true } },
-          userId: true, recipeId: true,
+          userId: true,
+          entries: { where: { endedAt: null }, take: 1, select: { id: true, recipeId: true } },
         },
       },
     },
   });
-  const recipeIds = challenges.flatMap((item) => item.participants.flatMap(({ recipeId }) => recipeId ? [recipeId] : []));
+  const items = page ? challenges.slice(0, limit) : challenges;
+  const recipeIds = [...new Set(items.flatMap((item) => item.participants.flatMap(({ entries }) =>
+    entries[0]?.recipeId ? [entries[0].recipeId] : [],
+  )))];
   const visible = recipeIds.length ? await prisma.post.findMany({
     where: { ...visiblePosts(viewerId), groupId, postType: 'RECIPE', id: { in: recipeIds } },
     select: { id: true, title: true, image: true },
   }) : [];
   const recipes = new Map(visible.map((recipe) => [recipe.id, recipe]));
-  return challenges.map(({ participants, ...challenge }) => ({
+  const nodes = items.map(({ participants, ...challenge }) => ({
     ...challenge,
     createdAt: challenge.createdAt.toISOString(),
     endsAt: challenge.endsAt?.toISOString(),
     participants: participants.map(({ userId }) => userId),
     people: participants.map(({ user }) => user),
-    entries: participants.flatMap(({ userId, recipeId }) => {
-      const recipe = recipeId ? recipes.get(recipeId) : undefined;
-      return recipe ? [{ userId, recipeId: recipe.id, recipe }] : [];
+    entries: participants.flatMap(({ userId, entries }) => {
+      const entry = entries[0];
+      const recipe = entry?.recipeId ? recipes.get(entry.recipeId) : undefined;
+      return recipe ? [{ id: entry.id, userId, recipeId: recipe.id, recipe }] : [];
     }),
   }));
+  const last = nodes.at(-1);
+  const endCursor = page && challenges.length > limit && last ? `${last.createdAt}|${last.id}` : null;
+  return { nodes, endCursor };
+}
+
+export async function listGroupChallenges(groupId: string, viewerId?: string) {
+  return (await findGroupChallenges(groupId, viewerId)).nodes;
+}
+
+export function pageGroupChallenges(groupId: string, viewerId?: string, filter?: ChallengeFilter, after?: string | null) {
+  return findGroupChallenges(groupId, viewerId, { filter, after });
 }
 
 async function challengeActor(tx: Prisma.TransactionClient, groupId: string, userId: string) {
   await lockGroupRow(tx, groupId);
-  const group = await tx.group.findUnique({
-    where: { id: groupId },
+  const group = await tx.group.findFirst({
+    where: { id: groupId, ...groupViewerNotBanned(userId) },
     select: {
       status: true, challengeCreatorPolicy: true, ownerId: true, createdById: true,
       members: { where: { userId, isApproved: true }, select: { role: true } },
@@ -83,6 +117,40 @@ async function findChallenge(tx: Prisma.TransactionClient, groupId: string, chal
   const challenge = await tx.groupChallenge.findFirst({ where: { id: challengeId, groupId, deletedAt: null } });
   if (!challenge) throw new Error('Challenge not found in this group.');
   return challenge;
+}
+
+export async function withdrawFromGroupChallenges(
+  tx: Prisma.TransactionClient, groupId: string, userId: string, actorId: string = userId, challengeId?: string,
+) {
+  const participant = { userId, challengeId, challenge: { groupId }, withdrawnAt: null };
+  const now = new Date();
+  await tx.groupChallengeEntry.updateMany({
+    where: { participant, endedAt: null },
+    data: { endedAt: now, endReason: 'WITHDRAWN', endedById: actorId },
+  });
+  await tx.groupChallengeParticipant.updateMany({
+    where: participant,
+    data: { withdrawnAt: now, recipeId: null },
+  });
+}
+
+export async function removeGroupChallengeEntry(userId: string, groupId: string, challengeId: string, entryId: string) {
+  return prisma.$transaction(async (tx) => {
+    const actor = await challengeActor(tx, groupId, userId);
+    if (!actor.canManage) throw new Error('Only group admins and moderators can remove challenge entries.');
+    await findChallenge(tx, groupId, challengeId);
+    const entry = await tx.groupChallengeEntry.findFirst({ where: { id: entryId, challengeId, endedAt: null }, select: { userId: true } });
+    if (!entry) throw new Error('This recipe is no longer the current entry.');
+    await tx.groupChallengeEntry.update({
+      where: { id: entryId },
+      data: { endedAt: new Date(), endReason: 'REMOVED', endedById: userId },
+    });
+    await tx.groupChallengeParticipant.update({
+      where: { challengeId_userId: { challengeId, userId: entry.userId } },
+      data: { recipeId: null },
+    });
+    return true;
+  });
 }
 
 export async function saveGroupChallenge(userId: string, groupId: string, input: ChallengeInput, challengeId?: string | null) {
@@ -135,7 +203,7 @@ export async function actOnGroupChallenge(userId: string, groupId: string, chall
         });
         break;
       case 'LEAVE':
-        await tx.groupChallengeParticipant.updateMany({ where: { challengeId, userId, withdrawnAt: null }, data: { withdrawnAt: now } });
+        await withdrawFromGroupChallenges(tx, groupId, userId, userId, challengeId);
         break;
       case 'JOIN':
       case 'SUBMIT_RECIPE': {
@@ -156,6 +224,20 @@ export async function actOnGroupChallenge(userId: string, groupId: string, chall
           select: { id: true },
         });
         if (!recipe) throw new Error('Choose one of your published recipes in this group.');
+        const removed = await tx.groupChallengeEntry.findFirst({
+          where: { challengeId, userId, recipeId: recipe.id, endReason: 'REMOVED' },
+          select: { id: true },
+        });
+        if (removed) throw new Error('Group staff removed this recipe from the challenge. Choose another recipe.');
+        const entry = await tx.groupChallengeEntry.findFirst({ where: { challengeId, userId, endedAt: null } });
+        if (entry?.recipeId === recipe.id) break;
+        if (entry) {
+          await tx.groupChallengeEntry.update({
+            where: { id: entry.id },
+            data: { endedAt: now, endReason: 'REPLACED', endedById: userId },
+          });
+        }
+        await tx.groupChallengeEntry.create({ data: { challengeId, userId, recipeId: recipe.id } });
         await tx.groupChallengeParticipant.update({ where, data: { recipeId: recipe.id } });
         break;
       }

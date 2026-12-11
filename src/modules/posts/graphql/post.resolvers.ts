@@ -1,8 +1,7 @@
 import { NotificationService } from '../../notifications/notification.service.js';
 import type { GraphQLContext } from '../../../graphql/graphql.types.js';
 import { groupPostAccess, visiblePosts } from '../post-visibility.js';
-import { assertNotGroupBanned } from '../../groups/group-ban.service.js';
-import { PostService } from '../post.service.js';
+import { PostService, type PostEditContent } from '../post.service.js';
 import { FriendsService } from '../../friends/friends.service.js';
 
 function toBase64(str: string): string {
@@ -745,100 +744,11 @@ export const postResolvers = {
 
     updatePost: async (
       _parent: unknown,
-      args: {
-        id: string;
-        input: {
-          caption?: string;
-          mentionedUserIds?: string[];
-          taggedUserIds?: string[];
-          title?: string;
-          audience?: any;
-          image?: string;
-          images?: string[];
-          ingredients?: string[];
-          instructions?: string[];
-          preparationTime?: number;
-          servings?: number;
-          cuisine?: string;
-          poll?: any;
-        };
-      },
-      context: GraphQLContext
+      args: { id: string; input: PostEditContent & { reviewToken?: string | null } },
+      context: GraphQLContext,
     ) => {
-      if (!context.currentUser) {
-        throw new Error('Authentication required.');
-      }
-      const existing = await context.prisma.post.findUnique({
-        where: { id: args.id },
-      });
-      if (!existing) {
-        throw new Error('Post not found.');
-      }
-      if (existing.authorId !== context.currentUser.id && context.currentUser.role !== 'ADMIN') {
-        throw new Error('Not authorized to edit this post.');
-      }
-      if (existing.groupId) await assertNotGroupBanned(existing.groupId, context.currentUser.id, context.prisma);
-
-      if (args.input.poll) {
-        const existingPoll = await (context.prisma as any).poll.findUnique({
-          where: { postId: args.id },
-        });
-        if (existingPoll) {
-          await PostService.updatePoll(
-            context.currentUser.id,
-            context.currentUser.role,
-            existingPoll.id,
-            args.input.poll
-          );
-        }
-      }
-
-      const updateData: any = {};
-      if (args.input.caption !== undefined || args.input.mentionedUserIds) {
-        updateData.mentionedUserIds = await NotificationService.resolveMentionedUserIdsFromContent(
-          (args.input.caption === undefined ? existing.caption : args.input.caption) || '',
-          args.input.mentionedUserIds ?? existing.mentionedUserIds,
-          existing.authorId,
-        );
-      }
-      if (args.input.taggedUserIds) {
-        updateData.taggedUserIds = await NotificationService.resolveTaggedUserIds(
-          args.input.taggedUserIds,
-          existing.authorId,
-        );
-      }
-      if (args.input.caption !== undefined) updateData.caption = args.input.caption;
-      if (args.input.title !== undefined) updateData.title = args.input.title;
-      if (args.input.audience !== undefined) updateData.audience = args.input.audience;
-      if (args.input.ingredients !== undefined) updateData.ingredients = args.input.ingredients;
-      if (args.input.instructions !== undefined) updateData.instructions = args.input.instructions;
-      if (args.input.preparationTime !== undefined) updateData.preparationTime = args.input.preparationTime;
-      if (args.input.servings !== undefined) updateData.servings = args.input.servings;
-      if (args.input.cuisine !== undefined) updateData.cuisine = args.input.cuisine;
-      if (args.input.images !== undefined) {
-        updateData.images = args.input.images;
-        updateData.image = args.input.images.length > 0 ? args.input.images[0] : null;
-      } else if (args.input.image !== undefined) {
-        updateData.image = args.input.image;
-        if (args.input.image && (!existing.images || existing.images.length === 0)) {
-          updateData.images = [args.input.image];
-        }
-      }
-
-      const updated = await context.prisma.post.update({
-        where: { id: args.id },
-        data: updateData,
-      });
-
-      if (updated.status === 'PUBLISHED' && (updateData.mentionedUserIds || updateData.taggedUserIds)) {
-        await NotificationService.notifyPostMentions(
-          updated,
-          [...existing.mentionedUserIds, ...existing.taggedUserIds],
-          context.currentUser.id,
-        ).catch(console.error);
-      }
-      const fullUpdatedPost = await PostService.getPostById(args.id, context.currentUser.id, false);
-      return fullUpdatedPost;
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return PostService.updatePost(context.currentUser.id, context.currentUser.role, args.id, args.input);
     },
 
     repostPost: async (
