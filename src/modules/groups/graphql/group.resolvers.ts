@@ -3,12 +3,18 @@ import type { GroupLeadershipRole } from '@prisma/client';
 import { getGroupRules, updateGroupRules, type GroupRulesAcceptance } from '../group-rules.service.js';
 import { inviteGroupLeadership, respondGroupLeadershipInvitation } from '../group-leadership.service.js';
 import { listGroupBans, unbanGroupMember } from '../group-ban.service.js';
+import { setGroupPostFeatured } from '../group-featured.service.js';
+import { listGroupPostReports, resolveGroupPostReport, submitGroupPostReport, type GroupReportAction } from '../group-report.service.js';
 import { GroupService, type GroupMembersPageArgs } from '../group.service.js';
 import { listPendingGroupPosts, reviewGroupPost } from '../group-post-review.service.js';
 import { actOnGroupChallenge, listGroupChallenges, saveGroupChallenge, type ChallengeAction, type ChallengeInput } from '../group-challenge.service.js';
 
 export const groupResolvers = {
   Query: {
+    groupPostReports: (_parent: unknown, args: { groupId: string; after?: string }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return listGroupPostReports(context.currentUser.id, args.groupId, args.after);
+    },
     groupBans: (_parent: unknown, args: { groupId: string; after?: string; search?: string }, context: GraphQLContext) => {
       if (!context.currentUser) throw new Error('Authentication required.');
       return listGroupBans(args.groupId, context.currentUser.id, args.after, args.search);
@@ -108,6 +114,18 @@ export const groupResolvers = {
   },
 
   Mutation: {
+    submitGroupPostReport: (_parent: unknown, args: { postId: string; reason: string }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return submitGroupPostReport(context.currentUser.id, args.postId, args.reason);
+    },
+    resolveGroupPostReport: (_parent: unknown, args: { groupId: string; reportId: string; action: GroupReportAction }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return resolveGroupPostReport(context.currentUser.id, args.groupId, args.reportId, args.action);
+    },
+    setGroupPostFeatured: (_parent: unknown, args: { groupId: string; postId: string; featured: boolean }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return setGroupPostFeatured(context.currentUser.id, args.groupId, args.postId, args.featured);
+    },
     banGroupMember: (_parent: unknown, args: { groupId: string; memberId: string }, context: GraphQLContext) => {
       if (!context.currentUser) throw new Error('Authentication required.');
       return GroupService.banMember(context.currentUser.id, args.groupId, args.memberId);

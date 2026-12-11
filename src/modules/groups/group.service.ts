@@ -325,9 +325,10 @@ const getGroupBySlug = async (
   let pendingRequestsCount = 0;
   let pendingPostsCount = 0;
   let bannedMembersCount = 0;
+  let pendingGroupReportsCount = 0;
 
   if (isGroupStaff) {
-    [pendingRequestsCount, pendingPostsCount, bannedMembersCount] = await Promise.all([
+    [pendingRequestsCount, pendingPostsCount, bannedMembersCount, pendingGroupReportsCount] = await Promise.all([
       prisma.groupMember.count({
         where: { groupId: group.id, isApproved: false },
       }),
@@ -335,6 +336,7 @@ const getGroupBySlug = async (
         where: { groupId: group.id, status: 'PENDING_APPROVAL', deletedAt: null },
       }),
       prisma.groupBan.count({ where: { groupId: group.id } }),
+      prisma.groupPostReport.count({ where: { groupId: group.id, status: 'PENDING' } }),
     ]);
   }
 
@@ -374,6 +376,7 @@ const getGroupBySlug = async (
     pendingRequestsCount,
     pendingPostsCount,
     bannedMembersCount,
+    pendingGroupReportsCount,
     isBannedFromGroup,
   };
 };

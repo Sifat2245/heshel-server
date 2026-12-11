@@ -13,6 +13,8 @@ export type NotificationKind =
   | 'GROUP_JOIN_REQUEST'
   | 'GROUP_JOIN_APPROVED'
   | 'GROUP_POST_REVIEW'
+  | 'GROUP_POST_REPORT'
+  | 'GROUP_POST_REPORT_RESOLVED'
   | 'POST_LIKE'
   | 'COMMENT_LIKE'
   | 'POST_COMMENT'
@@ -535,6 +537,47 @@ const notifyGroupJoinApproved = async (
 type ReviewGroup = { id: string; name: string; slug: string };
 type ReviewPost = { id: string; authorId: string };
 
+const notifyGroupPostReport = async (
+  group: ReviewGroup & { ownerId: string | null; createdById: string | null },
+  reportId: string,
+) => {
+  const staff = await prisma.groupMember.findMany({
+    where: { groupId: group.id, isApproved: true, role: { in: ['ADMIN', 'MODERATOR'] } },
+    select: { userId: true },
+  });
+  const recipients = new Set(staff.map(({ userId }) => userId));
+  const owner = group.ownerId ?? group.createdById;
+  if (owner) recipients.add(owner);
+  await Promise.all(Array.from(recipients, (recipientId) => createAndEmit({
+    recipientId,
+    type: 'GROUP_POST_REPORT',
+    aggregateKey: `GROUP_POST_REPORT:${reportId}`,
+    message: `A post in ${group.name} was reported.`,
+    link: `/group/${group.slug}/manage/reported`,
+    iconType: 'INVITE',
+    groupId: group.id,
+    metadata: { groupSlug: group.slug },
+  })));
+};
+
+const notifyGroupPostReportOutcome = async (
+  group: ReviewGroup,
+  reports: { id: string; reporterId: string }[],
+  action: 'RESOLVE' | 'DISMISS' | 'REMOVE_POST',
+) => {
+  const message = action === 'REMOVE_POST' ? 'Group staff reviewed your report and removed the post.'
+    : action === 'DISMISS' ? 'Group staff reviewed your report and dismissed it.'
+    : 'Group staff resolved your post report.';
+  await Promise.all(reports.map(({ id, reporterId }) => createAndEmit({
+    recipientId: reporterId,
+    type: 'GROUP_POST_REPORT_RESOLVED',
+    aggregateKey: `GROUP_POST_REPORT_RESOLVED:${id}`,
+    message,
+    iconType: 'INVITE',
+    groupId: group.id,
+  })));
+};
+
 const notifyGroupPostPending = async (post: ReviewPost, group: ReviewGroup) => {
   const row = await prisma.group.findUnique({
     where: { id: group.id },
@@ -976,6 +1019,8 @@ export const NotificationService = {
   resolveGroupLeadershipNotification,
   notifyGroupJoinApproved,
   notifyGroupPostPending,
+  notifyGroupPostReport,
+  notifyGroupPostReportOutcome,
   resolveGroupPostReview,
   notifyPostLike,
   handlePostUnlike,

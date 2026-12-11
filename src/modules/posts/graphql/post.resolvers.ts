@@ -121,13 +121,18 @@ export const postResolvers = {
         search?: string;
         authorId?: string;
         groupId?: string;
+        groupFeatured?: boolean;
+        groupSort?: 'NEWEST' | 'MOST_LIKED';
         filter?: string;
       },
       context: GraphQLContext
     ) => {
       const currentUserId = context.currentUser?.id;
-      const { first = 10, after, type, cuisine, search, authorId, groupId, filter } = args;
+      const { first = 10, after, type, cuisine, search, authorId, groupId, filter, groupFeatured, groupSort } = args;
       const limit = Math.min(Math.max(1, first || 10), 50);
+      const upperFilter = (filter || '').toUpperCase();
+      const isRankedFeed = !authorId && !groupId && (!upperFilter || upperFilter === 'ALL');
+      const useGroupVisibility = Boolean(groupId);
 
       const where: any = {
         status: 'PUBLISHED',
@@ -147,16 +152,18 @@ export const postResolvers = {
       }
 
       if (groupId) where.groupId = groupId;
+      if (groupId && groupFeatured) where.groupFeaturedAt = { not: null };
 
       if (search) {
         where.OR = [
           { title: { contains: search, mode: 'insensitive' } },
           { caption: { contains: search, mode: 'insensitive' } },
           { cuisine: { contains: search, mode: 'insensitive' } },
+          ...(groupId ? [{ poll: { question: { contains: search, mode: 'insensitive' } } }] : []),
         ];
       }
 
-      const myUser = currentUserId
+      const myUser = currentUserId && isRankedFeed
         ? await context.prisma.user.findUnique({
             where: { id: currentUserId },
             select: {
@@ -176,7 +183,7 @@ export const postResolvers = {
       let myGroupIds: string[] = [];
       let mutualCountsMap: Map<string, number> | null = null;
 
-      if (currentUserId) {
+      if (currentUserId && (!groupId || ['FRIENDS', 'FOLLOWING', 'GROUPS'].includes(upperFilter))) {
         const [friendsSet, follows, memberships] = await Promise.all([
           FriendsService.getFriendIdsForUser(currentUserId),
           context.prisma.follow.findMany({
@@ -193,7 +200,7 @@ export const postResolvers = {
         followingIds = follows.map((f) => f.followingId);
         myGroupIds = memberships.map((m) => m.groupId);
 
-        if (friendIdsSet.size > 0) {
+        if (isRankedFeed && friendIdsSet.size > 0) {
           mutualCountsMap = await FriendsService.getMutualCountsMap(
             friendIdsSet,
             currentUserId
@@ -202,7 +209,6 @@ export const postResolvers = {
       }
 
       // Explicit Filters handling
-      const upperFilter = (filter || '').toUpperCase();
       if ((upperFilter === 'FRIENDS' || upperFilter === 'FOLLOWING') && currentUserId) {
         const allowedAuthorIds = Array.from(
           new Set([...friendIdsSet, ...followingIds, currentUserId])
@@ -215,7 +221,7 @@ export const postResolvers = {
       }
 
       // Filter out blocked/blocking users
-      if (currentUserId) {
+      if (currentUserId && !useGroupVisibility) {
         const blocks = await context.prisma.userBlock.findMany({
           where: {
             OR: [{ blockerId: currentUserId }, { blockedId: currentUserId }],
@@ -246,7 +252,7 @@ export const postResolvers = {
       }
 
       // Filter out posts hidden by the viewer
-      if (currentUserId) {
+      if (currentUserId && !useGroupVisibility) {
         const hidden = await context.prisma.userHiddenPost.findMany({
           where: { userId: currentUserId },
           select: { postId: true },
@@ -354,7 +360,12 @@ export const postResolvers = {
         }
       }
 
-      where.AND = [...(where.AND || []), groupPostAccess(currentUserId, Boolean(groupId))];
+      where.AND = [
+        ...(where.AND || []),
+        ...(useGroupVisibility
+          ? [visiblePosts(currentUserId, true), ...(currentUserId ? [{ hiddenBy: { none: { userId: currentUserId } } }] : [])]
+          : [groupPostAccess(currentUserId)]),
+      ];
 
       let cursorObj: { id: string } | undefined = undefined;
       if (after) {
@@ -383,6 +394,7 @@ export const postResolvers = {
             avatar: true,
             coverImage: true,
             privacy: true,
+            status: true,
             ownerId: true,
             createdById: true,
           },
@@ -424,8 +436,6 @@ export const postResolvers = {
           },
         },
       };
-
-      const isRankedFeed = !authorId && !groupId && (!upperFilter || upperFilter === 'ALL');
 
       let nodes: any[] = [];
       let hasNextPage = false;
@@ -542,12 +552,17 @@ export const postResolvers = {
         rankedIds = rankedIds.filter((id, index) => index >= pageIds.length || byId.has(id));
         hasNextPage = rankedIds.length > nodes.length;
       } else {
-        // Pure Chronological Stream for explicit filters (Friends, Groups, Profile, etc.)
+        const orderBy = [
+          ...(groupId && groupFeatured ? [{ groupFeaturedAt: 'desc' as const }] : []),
+          ...(groupId && !groupFeatured && groupSort === 'MOST_LIKED' ? [{ likes: { _count: 'desc' as const } }] : []),
+          { createdAt: 'desc' as const },
+          { id: 'desc' as const },
+        ];
         const posts = await context.prisma.post.findMany({
           where,
           take: limit + 1,
           ...(cursorObj ? { cursor: cursorObj, skip: 1 } : {}),
-          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          orderBy,
           include: postInclude,
         });
 
@@ -1155,6 +1170,7 @@ export const postResolvers = {
   },
 
   Post: {
+    groupFeaturedAt: (post: { groupFeaturedAt?: Date | null }) => post.groupFeaturedAt?.toISOString() ?? null,
     mentionedUsers: (post: { mentionedUserIds?: string[] }, _args: unknown, context: GraphQLContext) =>
       postPeople(post.mentionedUserIds, context),
     taggedUsers: (post: { taggedUserIds?: string[] }, _args: unknown, context: GraphQLContext) =>

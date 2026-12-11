@@ -87,6 +87,7 @@ export const groupTypeDefs = /* GraphQL */ `
     pendingRequestsCount: Int
     pendingPostsCount: Int
     bannedMembersCount: Int
+    pendingGroupReportsCount: Int
     isBannedFromGroup: Boolean
     createdAt: String
   }
@@ -210,6 +211,10 @@ export const groupTypeDefs = /* GraphQL */ `
     poll: PendingGroupPostPoll
   }
   type PendingGroupPostsPage { nodes: [PendingGroupPost!]!, endCursor: ID }
+  type GroupReportPost { id: ID!, title: String, caption: String, authorName: String! }
+  type GroupPostReport { id: ID!, reason: String!, createdAt: String!, post: GroupReportPost }
+  type GroupPostReportsPage { nodes: [GroupPostReport!]!, endCursor: ID }
+  enum GroupReportAction { RESOLVE DISMISS REMOVE_POST }
   enum GroupPostReviewDecision { APPROVE REJECT }
   type GroupChallengeRecipe { id: ID!, title: String, image: String }
   type GroupChallengeEntry { userId: ID!, recipeId: ID!, recipe: GroupChallengeRecipe! }
@@ -230,6 +235,7 @@ export const groupTypeDefs = /* GraphQL */ `
   enum GroupChallengeAction { CLOSE REOPEN DELETE JOIN LEAVE SUBMIT_RECIPE }
   extend type Query {
     groupPendingPosts(groupId: ID!, after: ID): PendingGroupPostsPage!
+    groupPostReports(groupId: ID!, after: ID): GroupPostReportsPage!
     groupChallenges(groupId: ID!): [GroupChallenge!]!
   }
 
@@ -265,6 +271,9 @@ export const groupTypeDefs = /* GraphQL */ `
     respondGroupLeadershipInvitation(invitationId: ID!, action: GroupLeadershipResponse!): String!
     updateGroupLifecycle(groupId: ID!, action: String!): Group!
     reviewGroupPost(groupId: ID!, postId: ID!, decision: GroupPostReviewDecision!): Boolean!
+    setGroupPostFeatured(groupId: ID!, postId: ID!, featured: Boolean!): String
+    submitGroupPostReport(postId: ID!, reason: String!): Boolean!
+    resolveGroupPostReport(groupId: ID!, reportId: ID!, action: GroupReportAction!): Boolean!
     saveGroupChallenge(groupId: ID!, challengeId: ID, input: GroupChallengeInput!): Boolean!
     actOnGroupChallenge(groupId: ID!, challengeId: ID!, action: GroupChallengeAction!, recipeId: ID): Boolean!
   }

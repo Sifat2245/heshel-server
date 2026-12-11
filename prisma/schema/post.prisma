@@ -5,6 +5,7 @@ model Post {
   
   groupId         String?
   group           Group?      @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  groupFeaturedAt DateTime?
   
   postType        PostType      @default(CASUAL)
   status          PostStatus    @default(PUBLISHED)
@@ -33,6 +34,7 @@ model Post {
   poll            Poll?
   hiddenBy        UserHiddenPost[]
   notifications   Notification[]
+  groupReports    GroupPostReport[]
   challengeEntries GroupChallengeParticipant[]
 
   isCommentDisabled Boolean   @default(false)
@@ -44,6 +46,7 @@ model Post {
 
   @@index([authorId])
   @@index([groupId])
+  @@index([groupId, groupFeaturedAt, id])
   @@index([groupId, status, createdAt, id])
   @@index([audience])
   @@index([deletedAt])

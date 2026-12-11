@@ -12,3 +12,24 @@ model Report {
   @@index([status])
 }
 
+model GroupPostReport {
+  id           String       @id @default(cuid())
+  groupId      String
+  group        Group        @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  postId       String?
+  post         Post?        @relation(fields: [postId], references: [id], onDelete: SetNull)
+  reporterId   String
+  reporter     User         @relation("GroupPostReportsFiled", fields: [reporterId], references: [id], onDelete: Cascade)
+  reviewedById String?
+  reviewedBy   User?        @relation("GroupPostReportsReviewed", fields: [reviewedById], references: [id], onDelete: SetNull)
+  reason       String       @db.Text
+  status       ReportStatus @default(PENDING)
+  createdAt    DateTime     @default(now())
+  reviewedAt   DateTime?
+
+  @@index([groupId, status, id])
+  @@index([postId, status, reporterId])
+  @@index([reporterId])
+  @@index([reviewedById])
+}
+

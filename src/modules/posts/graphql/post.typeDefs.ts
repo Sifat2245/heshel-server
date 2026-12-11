@@ -36,6 +36,7 @@ export const postTypeDefs = /* GraphQL */ `
     avatar: String
     coverImage: String
     privacy: String
+    status: String
     isMember: Boolean
   }
 
@@ -119,6 +120,7 @@ export const postTypeDefs = /* GraphQL */ `
     authorGroupRole: String
     groupId: String
     group: PostGroup
+    groupFeaturedAt: String
     postType: PostType
     status: String
     audience: PostAudience
@@ -236,6 +238,8 @@ export const postTypeDefs = /* GraphQL */ `
       search: String
       authorId: ID
       groupId: ID
+      groupFeatured: Boolean
+      groupSort: GroupPostSort
       filter: String
     ): PostConnection!
 
@@ -248,6 +252,8 @@ export const postTypeDefs = /* GraphQL */ `
       after: String
     ): PostConnection!
   }
+
+  enum GroupPostSort { NEWEST MOST_LIKED }
 
   type Mutation {
     createPost(input: CreatePostInput!): Post!

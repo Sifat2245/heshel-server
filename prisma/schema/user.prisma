@@ -39,6 +39,8 @@ model User {
   groupChallenges GroupChallenge[]
   challengeParticipations GroupChallengeParticipant[]
   reportsFiled  Report[]      @relation("Reporter")
+  groupPostReportsFiled GroupPostReport[] @relation("GroupPostReportsFiled")
+  groupPostReportsReviewed GroupPostReport[] @relation("GroupPostReportsReviewed")
 
   // Social
   following     Follow[]      @relation("UserFollowing")

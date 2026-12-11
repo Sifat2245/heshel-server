@@ -320,6 +320,7 @@ const getPostById = async (id: string, currentUserId?: string, includeComments =
           avatar: true,
           coverImage: true,
           privacy: true,
+          status: true,
           ownerId: true,
           createdById: true,
         },
@@ -549,6 +550,7 @@ const createPost = async (authorId: string, postData: any, _userRole: string, or
           avatar: true,
           coverImage: true,
           privacy: true,
+          status: true,
           ownerId: true,
           createdById: true,
         },
@@ -889,6 +891,7 @@ const restorePost = async (userId: string, postId: string) => {
   if (post.authorId !== userId) {
     throw new Error('Not authorized to restore this post.');
   }
+  if (post.groupId && post.status === 'REJECTED') throw new Error('This post was removed by group staff.');
 
   const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
   if (post.deletedAt < thirtyDaysAgo) {
@@ -897,7 +900,7 @@ const restorePost = async (userId: string, postId: string) => {
   }
 
   const restored = await prisma.post.update({
-    where: { id: postId },
+    where: { id: postId, OR: [{ groupId: null }, { status: { not: 'REJECTED' } }] },
     data: { deletedAt: null },
   });
 
@@ -946,12 +949,12 @@ const formatPoll = (
   fallbackAuthorId?: string
 ) => {
   if (!poll) return null;
-  let totalVotes = 0;
+  const people = new Set<string>();
   const options = (poll.options || []).map((opt: any) => {
     const voterIds: string[] = Array.isArray(opt.voterIds)
       ? opt.voterIds
       : (opt.votes || []).map((v: any) => v.userId);
-    totalVotes += voterIds.length;
+    for (const voterId of voterIds) people.add(voterId);
     const hasVoted = currentUserId
       ? voterIds.includes(currentUserId)
       : typeof opt.hasVoted === 'boolean'
@@ -979,7 +982,7 @@ const formatPoll = (
     multiple: poll.multiple,
     closed: poll.closed,
     expiresAt: poll.expiresAt ? poll.expiresAt.toISOString() : null,
-    totalVotes,
+    totalVotes: people.size,
     options,
     createdAt:
       poll.createdAt instanceof Date
