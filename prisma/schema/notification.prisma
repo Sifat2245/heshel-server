@@ -21,6 +21,8 @@ model Notification {
   group               Group?             @relation(fields: [groupId], references: [id], onDelete: Cascade)
   invitationId        String?
   invitation          GroupInvitation?   @relation(fields: [invitationId], references: [id], onDelete: Cascade)
+  leadershipInvitationId String?
+  leadershipInvitation GroupLeadershipInvitation? @relation(fields: [leadershipInvitationId], references: [id], onDelete: Cascade)
   friendshipRequestId String?
   friendshipRequest   FriendshipRequest? @relation(fields: [friendshipRequestId], references: [id], onDelete: Cascade)
   metadata            Json?
@@ -34,6 +36,7 @@ model Notification {
   @@unique([recipientId, aggregateKey])
   @@index([recipientId, dismissedAt, createdAt(sort: Desc)])
   @@index([recipientId, readAt, dismissedAt])
+  @@index([leadershipInvitationId])
   @@map("notifications")
 }
 

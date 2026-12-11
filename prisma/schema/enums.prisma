@@ -75,6 +75,8 @@ enum NotificationType {
   FRIEND_REQUEST
   FRIEND_ACCEPT
   GROUP_INVITE
+  GROUP_LEADERSHIP_INVITE
+  GROUP_MEMBER_JOINED
   GROUP_JOIN_REQUEST
   GROUP_JOIN_APPROVED
   GROUP_POST_REVIEW
@@ -89,6 +91,12 @@ enum NotificationType {
 enum GroupJoinMode {
   DIRECT
   ADMIN_APPROVAL
+}
+
+enum GroupLeadershipRole {
+  ADMIN
+  MODERATOR
+  OWNER
 }
 
 enum GroupInvitationStatus {

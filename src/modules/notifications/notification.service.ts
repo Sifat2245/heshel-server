@@ -8,6 +8,8 @@ export type NotificationKind =
   | 'FRIEND_REQUEST'
   | 'FRIEND_ACCEPT'
   | 'GROUP_INVITE'
+  | 'GROUP_LEADERSHIP_INVITE'
+  | 'GROUP_MEMBER_JOINED'
   | 'GROUP_JOIN_REQUEST'
   | 'GROUP_JOIN_APPROVED'
   | 'GROUP_POST_REVIEW'
@@ -76,7 +78,9 @@ export const serializeNotification = (item: any) => {
     type: item.type,
     title: item.title || undefined,
     message: item.message,
-    link: item.commentId && item.postId
+    link: item.type === 'GROUP_INVITE' && item.actionable && item.group?.slug
+      ? `/group/${item.group.slug}?join=1`
+      : item.commentId && item.postId
       ? `/post/${item.postId}?comment=${item.commentId}`
       : item.link || undefined,
     iconType: item.iconType || 'SYSTEM',
@@ -134,6 +138,7 @@ const createAndEmit = async (params: {
   commentId?: string;
   groupId?: string;
   invitationId?: string;
+  leadershipInvitationId?: string;
   friendshipRequestId?: string;
   metadata?: Record<string, any>;
 }) => {
@@ -167,6 +172,7 @@ const createAndEmit = async (params: {
       commentId: params.commentId || null,
       groupId: params.groupId || null,
       invitationId: params.invitationId || null,
+      leadershipInvitationId: params.leadershipInvitationId || null,
       friendshipRequestId: params.friendshipRequestId || null,
       metadata: params.metadata as Prisma.InputJsonObject | undefined,
     },
@@ -434,9 +440,10 @@ const resolveGroupInviteNotification = async (
   }
 };
 
-const notifyGroupJoinRequest = async (
+const notifyGroupMembership = async (
   requesterId: string,
-  group: { id: string; name: string; slug: string; ownerId?: string | null; createdById?: string | null }
+  group: { id: string; name: string; slug: string; ownerId?: string | null; createdById?: string | null },
+  membership: { id: string; isApproved: boolean },
 ) => {
   const staffMembers = await prisma.groupMember.findMany({
     where: {
@@ -448,18 +455,20 @@ const notifyGroupJoinRequest = async (
   });
 
   const recipientSet = new Set<string>(staffMembers.map((m) => m.userId));
-  if (group.ownerId) recipientSet.add(group.ownerId);
-  if (group.createdById) recipientSet.add(group.createdById);
+  const ownerId = group.ownerId ?? group.createdById;
+  if (ownerId) recipientSet.add(ownerId);
   recipientSet.delete(requesterId);
+  const type = membership.isApproved ? 'GROUP_MEMBER_JOINED' : 'GROUP_JOIN_REQUEST';
 
   await Promise.all(
     Array.from(recipientSet).map((adminId) =>
       createAndEmit({
         recipientId: adminId,
         actorId: requesterId,
-        type: 'GROUP_JOIN_REQUEST',
-        message: `requested to join ${group.name}.`,
-        link: `/group/${group.slug}/manage/member-requests`,
+        type,
+        aggregateKey: `${type}:${membership.id}`,
+        message: membership.isApproved ? `joined ${group.name}.` : `requested to join ${group.name}.`,
+        link: membership.isApproved ? `/group/${group.slug}` : `/group/${group.slug}/manage/member-requests`,
         iconType: 'INVITE',
         actionable: false,
         groupId: group.id,
@@ -467,6 +476,42 @@ const notifyGroupJoinRequest = async (
       }).catch(() => null)
     )
   );
+};
+
+const notifyGroupLeadershipInvitation = async (
+  invite: { id: string; inviterId: string; role: 'ADMIN' | 'MODERATOR' | 'OWNER' },
+  userId: string,
+  group: { id: string; name: string; slug: string },
+) => createAndEmit({
+  recipientId: userId,
+  actorId: invite.inviterId,
+  type: 'GROUP_LEADERSHIP_INVITE',
+  aggregateKey: `GROUP_LEADERSHIP_INVITE:${invite.id}`,
+  message: invite.role === 'OWNER'
+    ? `invited you to take ownership of ${group.name}.`
+    : `invited you to become ${invite.role === 'ADMIN' ? 'an admin' : 'a moderator'} of ${group.name}.`,
+  link: `/group/${group.slug}`,
+  iconType: 'INVITE',
+  actionable: true,
+  actionStatus: 'PENDING',
+  groupId: group.id,
+  leadershipInvitationId: invite.id,
+});
+
+const resolveGroupLeadershipNotification = async (invitationId: string, status: 'ACCEPTED' | 'DECLINED' | 'CANCELLED') => {
+  const now = new Date();
+  const rows = await prisma.notification.updateManyAndReturn({
+    where: { leadershipInvitationId: invitationId, actionable: true },
+    data: { actionable: false, actionStatus: status, readAt: now, ...(status !== 'ACCEPTED' ? { dismissedAt: now } : {}) },
+    select: { id: true, recipientId: true },
+  });
+  for (const row of rows) {
+    if (status === 'ACCEPTED') {
+      emitToUser(row.recipientId, 'notification:updated', { id: row.id, actionable: false, actionStatus: status, isUnread: false });
+    } else {
+      emitToUser(row.recipientId, 'notification:dismissed', { id: row.id });
+    }
+  }
 };
 
 const notifyGroupJoinApproved = async (
@@ -926,7 +971,9 @@ export const NotificationService = {
   notifyFriendAccepted,
   notifyGroupInvite,
   resolveGroupInviteNotification,
-  notifyGroupJoinRequest,
+  notifyGroupMembership,
+  notifyGroupLeadershipInvitation,
+  resolveGroupLeadershipNotification,
   notifyGroupJoinApproved,
   notifyGroupPostPending,
   resolveGroupPostReview,

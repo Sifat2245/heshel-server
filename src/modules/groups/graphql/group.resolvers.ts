@@ -1,4 +1,7 @@
 import type { GraphQLContext } from '../../../graphql/graphql.types.js';
+import type { GroupLeadershipRole } from '@prisma/client';
+import { getGroupRules, updateGroupRules, type GroupRulesAcceptance } from '../group-rules.service.js';
+import { inviteGroupLeadership, respondGroupLeadershipInvitation } from '../group-leadership.service.js';
 import { GroupService, type GroupMembersPageArgs } from '../group.service.js';
 import { listPendingGroupPosts, reviewGroupPost } from '../group-post-review.service.js';
 import { actOnGroupChallenge, listGroupChallenges, saveGroupChallenge, type ChallengeAction, type ChallengeInput } from '../group-challenge.service.js';
@@ -100,6 +103,18 @@ export const groupResolvers = {
   },
 
   Mutation: {
+    updateGroupRules: (_parent: unknown, args: { groupId: string; version: number; rules: { title: string; body: string }[] }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return updateGroupRules(context.currentUser.id, args.groupId, args.version, args.rules);
+    },
+    inviteGroupLeadership: (_parent: unknown, args: { groupId: string; userId: string; role: GroupLeadershipRole }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return inviteGroupLeadership(context.currentUser.id, args.groupId, args.userId, args.role);
+    },
+    respondGroupLeadershipInvitation: (_parent: unknown, args: { invitationId: string; action: 'ACCEPT' | 'DECLINE' }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return respondGroupLeadershipInvitation(context.currentUser.id, args.invitationId, args.action);
+    },
     saveGroupChallenge: (_parent: unknown, args: { groupId: string; challengeId?: string; input: ChallengeInput }, context: GraphQLContext) => {
       if (!context.currentUser) throw new Error('Authentication required.');
       return saveGroupChallenge(context.currentUser.id, args.groupId, args.input, args.challengeId);
@@ -141,13 +156,13 @@ export const groupResolvers = {
 
     joinGroup: async (
       _parent: unknown,
-      args: { groupId: string },
+      args: { groupId: string; rulesAcceptance?: GroupRulesAcceptance },
       context: GraphQLContext
     ) => {
       if (!context.currentUser) {
         throw new Error('Authentication required.');
       }
-      const res = await GroupService.joinGroup(context.currentUser.id, args.groupId);
+      const res = await GroupService.joinGroup(context.currentUser.id, args.groupId, args.rulesAcceptance);
       return {
         success: true,
         isApproved: Boolean(res.isApproved),
@@ -253,7 +268,7 @@ export const groupResolvers = {
 
     respondGroupInvitation: async (
       _parent: unknown,
-      args: { invitationId: string; action: string },
+      args: { invitationId: string; action: string; rulesAcceptance?: GroupRulesAcceptance },
       context: GraphQLContext
     ) => {
       if (!context.currentUser) {
@@ -263,7 +278,8 @@ export const groupResolvers = {
       const res = await GroupService.respondToInvitation(
         context.currentUser.id,
         args.invitationId,
-        action
+        action,
+        args.rulesAcceptance,
       );
       return {
         success: true,
@@ -321,13 +337,14 @@ export const groupResolvers = {
 
     acceptGroupInviteLink: async (
       _parent: unknown,
-      args: { token: string },
+      args: { token: string; rulesAcceptance?: GroupRulesAcceptance },
       context: GraphQLContext
     ) => {
       if (!context.currentUser) throw new Error('Authentication required.');
       const res = await GroupService.acceptGroupInviteLink(
         context.currentUser.id,
-        args.token
+        args.token,
+        args.rulesAcceptance,
       );
       return {
         success: true,
@@ -401,6 +418,7 @@ export const groupResolvers = {
   },
 
   Group: {
+    rules: (group: { id: string; rulesVersion: number }) => getGroupRules(group),
     membersCount: (g: any) => g._count?.members ?? g.memberCount ?? g.membersCount ?? (g.members?.length || 0),
     postsCount: (g: any) => g._count?.posts ?? g.postCount ?? g.postsCount ?? 0,
     ownerId: (g: any) => g.ownerId || g.createdById || null,

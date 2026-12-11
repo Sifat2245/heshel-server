@@ -12,6 +12,7 @@ model Group {
   requiresPostApproval   Boolean                @default(false)
   challengeCreatorPolicy ChallengeCreatorPolicy @default(STAFF)
   version                Int                    @default(1)
+  rulesVersion           Int                    @default(0)
   archivedAt             DateTime?
   ownerId                String?
   owner                  User?                  @relation("GroupOwner", fields: [ownerId], references: [id], onDelete: Restrict)
@@ -24,12 +25,26 @@ model Group {
   posts                  Post[]
   notifications          Notification[]
   challenges             GroupChallenge[]
+  rules                  GroupRule[]
+  leadershipInvitations  GroupLeadershipInvitation[]
 
   createdAt              DateTime               @default(now())
   updatedAt              DateTime               @updatedAt
 
   @@index([status, discoverability, createdAt])
   @@index([ownerId])
+}
+
+model GroupRule {
+  id       String @id @default(cuid())
+  groupId  String
+  group    Group  @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  version  Int
+  position Int
+  title    String
+  body     String @db.Text
+
+  @@unique([groupId, version, position])
 }
 
 model GroupChallenge {
@@ -72,11 +87,33 @@ model GroupMember {
   user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   role       GroupRole @default(MEMBER)
   isApproved Boolean   @default(true)
+  acceptedRulesVersion Int?
+  acceptedRulesAt DateTime?
+  leadershipInvitations GroupLeadershipInvitation[]
   createdAt  DateTime  @default(now())
 
   @@unique([groupId, userId])
   @@index([groupId])
   @@index([userId])
+}
+
+model GroupLeadershipInvitation {
+  id           String                @id @default(cuid())
+  groupId      String
+  group        Group                 @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  memberId     String
+  member       GroupMember           @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  inviterId    String
+  inviter      User                  @relation(fields: [inviterId], references: [id], onDelete: Cascade)
+  role         GroupLeadershipRole
+  previousRole GroupRole
+  status       GroupInvitationStatus @default(PENDING)
+  createdAt    DateTime              @default(now())
+  respondedAt  DateTime?
+  notifications Notification[]
+
+  @@index([groupId, status, role])
+  @@index([memberId, status])
 }
 
 model GroupInvitation {

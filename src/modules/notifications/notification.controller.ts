@@ -4,6 +4,7 @@ import { sendResponse } from '../../shared/utils/send-response.js';
 import { NotificationService } from './notification.service.js';
 import { FriendsService } from '../friends/friends.service.js';
 import { GroupService } from '../groups/group.service.js';
+import { respondGroupLeadershipInvitation } from '../groups/group-leadership.service.js';
 import prisma from '../../lib/prisma.js';
 
 const db = prisma as any;
@@ -57,6 +58,7 @@ const respondToNotification = CatchAsync(async (req: Request, res: Response) => 
     throw new Error('Notification not found.');
   }
 
+  let actionStatus: string | undefined;
   if (notification.type === 'FRIEND_REQUEST') {
     const target = notification.friendshipRequestId || notification.actorId;
     if (!target) throw new Error('Friend request reference is missing.');
@@ -73,8 +75,12 @@ const respondToNotification = CatchAsync(async (req: Request, res: Response) => 
     await GroupService.respondToInvitation(
       userId,
       notification.invitationId,
-      action as 'ACCEPT' | 'DECLINE'
+      action,
+      req.body?.rulesAcceptance,
     );
+  } else if (notification.type === 'GROUP_LEADERSHIP_INVITE') {
+    if (!notification.leadershipInvitationId) throw new Error('Leadership invitation reference is missing.');
+    actionStatus = await respondGroupLeadershipInvitation(userId, notification.leadershipInvitationId, action);
   } else {
     await NotificationService.dismissNotification(userId, notificationId);
   }
@@ -83,7 +89,7 @@ const respondToNotification = CatchAsync(async (req: Request, res: Response) => 
     statusCode: 200,
     success: true,
     message: `Notification ${action.toLowerCase()}ed.`,
-    data: { id: notificationId, action },
+    data: { id: notificationId, action, actionStatus },
   });
 });
 

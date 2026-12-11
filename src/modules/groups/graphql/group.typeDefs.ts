@@ -30,9 +30,18 @@ export const groupTypeDefs = /* GraphQL */ `
   type GroupPendingInviteSummary {
     id: ID!
     role: String!
+    requiresAdminApproval: Boolean!
     inviter: GroupMemberUser
     createdAt: String
   }
+
+  type GroupRule { id: ID!, title: String!, body: String! }
+  type GroupRuleSet { rulesVersion: Int!, rules: [GroupRule!]! }
+  input GroupRuleInput { title: String!, body: String! }
+  input GroupRulesAcceptanceInput { version: Int!, ruleIds: [ID!]! }
+  enum GroupLeadershipRole { ADMIN MODERATOR OWNER }
+  enum GroupLeadershipResponse { ACCEPT DECLINE }
+  type GroupLeadershipInvitation { id: ID!, role: GroupLeadershipRole!, status: String! }
 
   type Group {
     id: ID!
@@ -48,6 +57,8 @@ export const groupTypeDefs = /* GraphQL */ `
     requiresPostApproval: Boolean
     challengeCreatorPolicy: String
     version: Int
+    rulesVersion: Int!
+    rules: [GroupRule!]!
     archivedAt: String
     ownerId: ID
     owner: GroupMemberUser
@@ -92,6 +103,8 @@ export const groupTypeDefs = /* GraphQL */ `
     role: String!
     isApproved: Boolean!
     createdAt: String!
+    acceptedRulesVersion: Int
+    acceptedRulesAt: String
     user: GroupJoinRequestUser
   }
 
@@ -125,6 +138,8 @@ export const groupTypeDefs = /* GraphQL */ `
     avatar: String
     coverImage: String
     membersCount: Int
+    rulesVersion: Int!
+    rules: [GroupRule!]!
   }
 
   type GroupInvitePreview {
@@ -213,21 +228,24 @@ export const groupTypeDefs = /* GraphQL */ `
       avatar: String
       invitedUserIds: [ID!]
     ): Group!
-    joinGroup(groupId: ID!): GroupJoinResult!
+    joinGroup(groupId: ID!, rulesAcceptance: GroupRulesAcceptanceInput): GroupJoinResult!
     leaveGroup(groupId: ID!): Boolean!
     handleGroupJoinRequest(groupId: ID!, memberId: ID!, action: String!): Boolean!
     updateGroupMemberRole(groupId: ID!, memberId: ID!, role: String!): GroupMember!
     removeGroupMember(groupId: ID!, memberId: ID!): Boolean!
     addGroupMember(groupId: ID!, userId: ID!, role: String): GroupMember!
     inviteGroupMember(groupId: ID!, userId: ID!, role: String): GroupInvitationResult!
-    respondGroupInvitation(invitationId: ID!, action: String!): GroupJoinResult!
+    respondGroupInvitation(invitationId: ID!, action: String!, rulesAcceptance: GroupRulesAcceptanceInput): GroupJoinResult!
     cancelGroupInvitation(groupId: ID!, invitationId: ID!): Boolean!
     regenerateGroupInviteLink(groupId: ID!): GroupInviteLinkItem!
     revokeGroupInviteLink(groupId: ID!, linkId: ID): Boolean!
-    acceptGroupInviteLink(token: String!): GroupJoinResult!
+    acceptGroupInviteLink(token: String!, rulesAcceptance: GroupRulesAcceptanceInput): GroupJoinResult!
     updateGroupCover(groupId: ID!, coverImage: String!): Group!
     updateGroupSettings(groupId: ID!, input: UpdateGroupSettingsInput!): Group!
     transferGroupOwnership(groupId: ID!, newOwnerUserId: ID!): Group!
+    updateGroupRules(groupId: ID!, version: Int!, rules: [GroupRuleInput!]!): GroupRuleSet!
+    inviteGroupLeadership(groupId: ID!, userId: ID!, role: GroupLeadershipRole!): GroupLeadershipInvitation!
+    respondGroupLeadershipInvitation(invitationId: ID!, action: GroupLeadershipResponse!): String!
     updateGroupLifecycle(groupId: ID!, action: String!): Group!
     reviewGroupPost(groupId: ID!, postId: ID!, decision: GroupPostReviewDecision!): Boolean!
     saveGroupChallenge(groupId: ID!, challengeId: ID, input: GroupChallengeInput!): Boolean!

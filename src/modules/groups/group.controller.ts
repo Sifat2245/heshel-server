@@ -37,7 +37,7 @@ const getGroupBySlug = CatchAsync(async (req: Request, res: Response) => {
 
 const joinGroup = CatchAsync(async (req: Request, res: Response) => {
   const groupId = req.params.id as string;
-  const result = await GroupService.joinGroup(req.user!.id, groupId);
+  const result = await GroupService.joinGroup(req.user!.id, groupId, req.body?.rulesAcceptance);
   sendResponse(res, {
     statusCode: 201,
     success: true,
