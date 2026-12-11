@@ -2,7 +2,7 @@ import type { Prisma } from '@prisma/client';
 import crypto from 'node:crypto';
 import prisma from '../../lib/prisma.js';
 import slugify from 'slugify';
-import { groupAdminWhere, groupOwnerWhere } from './group-visibility.js';
+import { discoverableGroups, groupAdminWhere, groupOwnerWhere, lockGroupRow } from './group-visibility.js';
 import { NotificationService } from '../notifications/notification.service.js';
 
 const db = prisma as any;
@@ -34,13 +34,19 @@ interface UpdateGroupSettingsInput {
 const getEffectiveOwnerId = (group: { ownerId?: string | null; createdById?: string | null }) =>
   group.ownerId || group.createdById || null;
 
+function ensureMembershipOpen<T extends { status: string }>(group: T | null | undefined): asserts group is T {
+  if (!group || group.status === 'DELETED') throw new Error('Group not found.');
+  if (group.status === 'ARCHIVED') throw new Error('Unarchive this group before changing membership.');
+}
+
 const isUserGroupStaff = async (
   group: { id: string; ownerId?: string | null; createdById?: string | null },
-  userId?: string | null
+  userId?: string | null,
+  client: Prisma.TransactionClient = prisma,
 ) => {
   if (!userId) return false;
   if (getEffectiveOwnerId(group) === userId) return true;
-  const membership = await prisma.groupMember.findUnique({
+  const membership = await client.groupMember.findUnique({
     where: { groupId_userId: { groupId: group.id, userId } },
     select: { role: true, isApproved: true },
   });
@@ -48,6 +54,13 @@ const isUserGroupStaff = async (
     membership?.isApproved && ['ADMIN', 'MODERATOR'].includes(membership.role)
   );
 };
+
+async function lockOpenGroup(tx: Prisma.TransactionClient, groupId: string) {
+  await lockGroupRow(tx, groupId);
+  const group = await tx.group.findUnique({ where: { id: groupId } });
+  ensureMembershipOpen(group);
+  return group;
+}
 
 const createGroup = async (userId: string, data: CreateGroupInput) => {
   const {
@@ -180,7 +193,7 @@ const getGroups = async (search?: string, myGroups?: boolean, currentUserId?: st
       ],
     });
   } else {
-    andConditions.push(activeOrPaused, { OR: [{ discoverability: 'VISIBLE' }, ...membership] });
+    andConditions.push(discoverableGroups(currentUserId));
   }
 
   if (search) {
@@ -300,6 +313,9 @@ const getGroupBySlug = async (
   if (group.status === 'ARCHIVED' && !isOwner && !(myMembership?.role === 'ADMIN' && myMembership.isApproved)) {
     throw new Error('This group has been archived.');
   }
+  if (group.discoverability === 'HIDDEN' && !isOwner && !myMembership && !myPendingInvite) {
+    return null;
+  }
 
   let pendingRequestsCount = 0;
   let pendingPostsCount = 0;
@@ -315,7 +331,8 @@ const getGroupBySlug = async (
     ]);
   }
 
-  const canViewMembers = group.privacy === 'PUBLIC' || Boolean(myMembership?.isApproved) || isOwner;
+  const canViewMembers = (group.privacy === 'PUBLIC' && group.discoverability === 'VISIBLE') ||
+    Boolean(myMembership?.isApproved) || isOwner;
   const myMembershipStatus = myMembership
     ? myMembership.isApproved
       ? 'APPROVED'
@@ -362,7 +379,7 @@ const getMembersPage = async (args: GroupMembersPageArgs, viewerId?: string) => 
   const group = await prisma.group.findUnique({
     where: { id: args.groupId },
     select: {
-      createdById: true, ownerId: true, privacy: true, status: true,
+      createdById: true, ownerId: true, privacy: true, discoverability: true, status: true,
       members: viewerId ? { where: { userId: viewerId, isApproved: true }, select: { role: true } } : false,
     },
   });
@@ -371,7 +388,7 @@ const getMembersPage = async (args: GroupMembersPageArgs, viewerId?: string) => 
   const isOwner = Boolean(viewerId && (group.ownerId || group.createdById) === viewerId);
   const membership = group.members?.[0];
   if (group.status === 'ARCHIVED' && !isOwner && membership?.role !== 'ADMIN') return empty;
-  if (group.privacy !== 'PUBLIC' && !isOwner && !membership) return empty;
+  if ((group.privacy !== 'PUBLIC' || group.discoverability === 'HIDDEN') && !isOwner && !membership) return empty;
 
   const all: Prisma.GroupMemberWhereInput = { groupId: args.groupId, isApproved: true };
   const admin: Prisma.GroupMemberWhereInput = group.createdById
@@ -427,7 +444,7 @@ const joinGroup = async (userId: string, groupIdOrSlug: string) => {
       OR: [{ id: groupIdOrSlug }, { slug: groupIdOrSlug }],
     },
   });
-  if (!group || group.status === 'DELETED') throw new Error('Group not found.');
+  ensureMembershipOpen(group);
 
   const existingMember = await prisma.groupMember.findUnique({
     where: {
@@ -455,18 +472,15 @@ const joinGroup = async (userId: string, groupIdOrSlug: string) => {
     return { isApproved: Boolean(res.isApproved), membership };
   }
 
-  const isApproved = (group as any).joinMode !== 'ADMIN_APPROVAL';
-
-  const membership = await prisma.groupMember.create({
-    data: {
-      groupId: group.id,
-      userId,
-      role: 'MEMBER',
-      isApproved,
-    },
+  const membership = await prisma.$transaction(async (tx) => {
+    const current = await lockOpenGroup(tx, group.id);
+    if (current.discoverability === 'HIDDEN') throw new Error('You need an invitation to join this group.');
+    return tx.groupMember.create({
+      data: { groupId: group.id, userId, role: 'MEMBER', isApproved: current.joinMode !== 'ADMIN_APPROVAL' },
+    });
   });
 
-  if (!isApproved) {
+  if (!membership.isApproved) {
     await NotificationService.notifyGroupJoinRequest(userId, {
       id: group.id,
       name: group.name,
@@ -476,7 +490,7 @@ const joinGroup = async (userId: string, groupIdOrSlug: string) => {
     }).catch(() => {});
   }
 
-  return { isApproved, membership };
+  return { isApproved: membership.isApproved, membership };
 };
 
 const leaveGroup = async (userId: string, groupIdOrSlug: string) => {
@@ -485,14 +499,14 @@ const leaveGroup = async (userId: string, groupIdOrSlug: string) => {
       OR: [{ id: groupIdOrSlug }, { slug: groupIdOrSlug }],
     },
   });
-  if (!group || group.status === 'DELETED') throw new Error('Group not found.');
+  ensureMembershipOpen(group);
 
-  if (getEffectiveOwnerId(group) === userId) {
-    throw new Error('Group owner cannot leave. Please transfer ownership or archive the group first.');
-  }
-
-  await prisma.groupMember.deleteMany({
-    where: { groupId: group.id, userId },
+  await prisma.$transaction(async (tx) => {
+    const current = await lockOpenGroup(tx, group.id);
+    if (getEffectiveOwnerId(current) === userId) {
+      throw new Error('Transfer ownership before leaving the group.');
+    }
+    await tx.groupMember.deleteMany({ where: { groupId: group.id, userId } });
   });
 
   return { groupId: group.id };
@@ -505,49 +519,28 @@ const handleJoinRequest = async (
   memberId: string,
   action: 'APPROVE' | 'REJECT'
 ) => {
-  const group = await prisma.group.findUnique({ where: { id: groupId } });
-  if (!group || group.status === 'DELETED') throw new Error('Group not found.');
+  const { group, member } = await prisma.$transaction(async (tx) => {
+    const group = await lockOpenGroup(tx, groupId);
+    if (!await isUserGroupStaff(group, callerUserId, tx)) {
+      throw new Error('Only group admins and moderators can process join requests.');
+    }
+    const where = { id: memberId, groupId, isApproved: false };
+    const targetMember = await tx.groupMember.findFirst({ where });
+    if (!targetMember) throw new Error('Membership request not found in this group.');
 
-  const callerMembership = await prisma.groupMember.findUnique({
-    where: { groupId_userId: { groupId, userId: callerUserId } },
+    const member = action === 'APPROVE'
+      ? await tx.groupMember.update({ where, data: { isApproved: true, role: 'MEMBER' } })
+      : await tx.groupMember.delete({ where });
+    return { group, member };
   });
-
-  const isOwner = getEffectiveOwnerId(group) === callerUserId;
-  const isGroupStaff =
-    isOwner ||
-    Boolean(
-      callerMembership?.isApproved &&
-        ['ADMIN', 'MODERATOR'].includes(callerMembership.role)
-    );
-
-  if (!isGroupStaff) {
-    throw new Error('Only group admins and moderators can process join requests.');
-  }
-
-  const targetMember = await prisma.groupMember.findUnique({ where: { id: memberId } });
-  if (!targetMember || targetMember.groupId !== groupId) {
-    throw new Error('Membership request not found in this group.');
-  }
-
   if (action === 'APPROVE') {
-    const approved = await prisma.groupMember.update({
-      where: { id: memberId },
-      data: { isApproved: true, role: 'MEMBER' },
-      include: {
-        user: { select: { id: true, name: true, image: true } },
-      },
-    });
-    await NotificationService.notifyGroupJoinApproved(callerUserId, targetMember.userId, {
+    await NotificationService.notifyGroupJoinApproved(callerUserId, member.userId, {
       id: group.id,
       name: group.name,
       slug: group.slug,
     }).catch(() => {});
-    return approved;
-  } else {
-    return await prisma.groupMember.delete({
-      where: { id: memberId },
-    });
   }
+  return member;
 };
 
 const updateMemberRole = async (
@@ -562,8 +555,7 @@ const updateMemberRole = async (
   }
 
   return await prisma.$transaction(async (tx) => {
-    const group = await tx.group.findUnique({ where: { id: groupId } });
-    if (!group || group.status === 'DELETED') throw new Error('Group not found.');
+    const group = await lockOpenGroup(tx, groupId);
 
     const effectiveOwnerId = getEffectiveOwnerId(group);
     const isOwner = effectiveOwnerId === callerUserId;
@@ -620,8 +612,7 @@ const removeMember = async (
   memberId: string
 ) => {
   return await prisma.$transaction(async (tx) => {
-    const group = await tx.group.findUnique({ where: { id: groupId } });
-    if (!group || group.status === 'DELETED') throw new Error('Group not found.');
+    const group = await lockOpenGroup(tx, groupId);
 
     const effectiveOwnerId = getEffectiveOwnerId(group);
     const isOwner = effectiveOwnerId === callerUserId;
@@ -666,55 +657,32 @@ const removeMember = async (
 
 const addMember = async (
   callerUserId: string,
-  callerRole: string,
+  _callerRole: string,
   groupId: string,
   userId: string,
   role: 'ADMIN' | 'MODERATOR' | 'MEMBER' = 'MEMBER'
 ) => {
-  const group = await prisma.group.findUnique({ where: { id: groupId } });
-  if (!group) throw new Error('Group not found.');
-
-  const callerMembership = await prisma.groupMember.findUnique({
-    where: { groupId_userId: { groupId, userId: callerUserId } },
-  });
-
-  const isMember = group.createdById === callerUserId || Boolean(callerMembership?.isApproved);
-  const isPlatformAdmin = callerRole === 'ADMIN';
-
-  if (!isMember && !isPlatformAdmin) {
-    throw new Error('You must be a member to invite or add people to this group.');
-  }
-
-  const targetUser = await prisma.user.findUnique({ where: { id: userId } });
-  if (!targetUser) throw new Error('User not found.');
-
-  const existing = await prisma.groupMember.findUnique({
-    where: { groupId_userId: { groupId, userId } },
-  });
-
-  if (existing) {
-    if (existing.isApproved) {
-      throw new Error('This user is already a member of the group.');
-    }
-    return await prisma.groupMember.update({
-      where: { id: existing.id },
-      data: { isApproved: true },
-      include: {
-        user: { select: { id: true, name: true, image: true, email: true } },
-      },
+  return prisma.$transaction(async (tx) => {
+    const group = await lockOpenGroup(tx, groupId);
+    if (group.discoverability === 'HIDDEN') throw new Error('Invite members to join this group.');
+    const where = { groupId_userId: { groupId, userId } };
+    const caller = await tx.groupMember.findUnique({
+      where: { groupId_userId: { groupId, userId: callerUserId } },
     });
-  }
-
-  return await prisma.groupMember.create({
-    data: {
-      groupId,
-      userId,
-      role: (role as any) || 'MEMBER',
-      isApproved: true,
-    },
-    include: {
-      user: { select: { id: true, name: true, image: true, email: true } },
-    },
+    const admin = getEffectiveOwnerId(group) === callerUserId || (caller?.isApproved && caller.role === 'ADMIN');
+    if (!admin && !(caller?.isApproved && caller.role === 'MODERATOR' && role === 'MEMBER')) {
+      throw new Error('Only authorized group staff can add members directly.');
+    }
+    const targetUser = await tx.user.findFirst({ where: { id: userId, deletedAt: null, isBanned: false, status: 'ACTIVE' } });
+    if (!targetUser) throw new Error('User not found.');
+    const existing = await tx.groupMember.findUnique({ where });
+    if (existing?.isApproved) throw new Error('This user is already a member of the group.');
+    return tx.groupMember.upsert({
+      where,
+      create: { groupId, userId, role, isApproved: true },
+      update: { isApproved: true, role: 'MEMBER' },
+      include: { user: { select: { id: true, name: true, image: true } } },
+    });
   });
 };
 
@@ -726,7 +694,8 @@ const inviteMember = async (
   role: 'ADMIN' | 'MODERATOR' | 'MEMBER' = 'MEMBER'
 ) => {
   const group = await prisma.group.findUnique({ where: { id: groupId } });
-  if (!group || group.status === 'DELETED') throw new Error('Group not found.');
+  ensureMembershipOpen(group);
+  if (role !== 'MEMBER') throw new Error('Invitations grant a member role. Use the Members page to change roles.');
 
   if (callerUserId === inviteeId) {
     throw new Error('You cannot invite yourself to a group.');
@@ -736,7 +705,7 @@ const inviteMember = async (
     where: { groupId_userId: { groupId, userId: callerUserId } },
   });
 
-  const isMember = group.createdById === callerUserId || Boolean(callerMembership?.isApproved);
+  const isMember = getEffectiveOwnerId(group) === callerUserId || Boolean(callerMembership?.isApproved);
   const isPlatformAdmin = callerRole === 'ADMIN';
 
   if (!isMember && !isPlatformAdmin) {
@@ -771,24 +740,25 @@ const inviteMember = async (
     throw new Error('This user is already a member of the group.');
   }
 
-  const invitation = await db.groupInvitation.upsert({
-    where: { groupId_inviteeId: { groupId, inviteeId } },
-    update: {
-      inviterId: callerUserId,
-      role: (role as any) || 'MEMBER',
-      status: 'PENDING',
-      respondedAt: null,
-    },
-    create: {
-      groupId,
-      inviterId: callerUserId,
-      inviteeId,
-      role: (role as any) || 'MEMBER',
-      status: 'PENDING',
-    },
-    include: {
-      invitee: { select: { id: true, name: true, image: true } },
-    },
+  const invitation = await prisma.$transaction(async (tx) => {
+    await lockOpenGroup(tx, groupId);
+    return tx.groupInvitation.upsert({
+      where: { groupId_inviteeId: { groupId, inviteeId } },
+      update: {
+        inviterId: callerUserId,
+        role: 'MEMBER',
+        status: 'PENDING',
+        respondedAt: null,
+      },
+      create: {
+        groupId,
+        inviterId: callerUserId,
+        inviteeId,
+        role: 'MEMBER',
+        status: 'PENDING',
+      },
+      include: { invitee: { select: { id: true, name: true, image: true } } },
+    });
   });
 
   await NotificationService.notifyGroupInvite(
@@ -830,31 +800,25 @@ const respondToInvitation = async (
 
   const now = new Date();
   if (action === 'ACCEPT') {
-    const inviterIsStaff = await isUserGroupStaff(invitation.group, invitation.inviterId);
-    const shouldApproveDirectly =
-      (invitation.group as any).joinMode !== 'ADMIN_APPROVAL' || inviterIsStaff;
-
-    const existingMember = await prisma.groupMember.findUnique({
-      where: { groupId_userId: { groupId: invitation.groupId, userId } },
-    });
-    const finalApproved = existingMember?.isApproved ? true : shouldApproveDirectly;
-
-    await prisma.$transaction([
-      db.groupInvitation.update({
-        where: { id: invitation.id },
+    const finalApproved = await prisma.$transaction(async (tx) => {
+      const group = await lockOpenGroup(tx, invitation.groupId);
+      const inviterIsStaff = await isUserGroupStaff(group, invitation.inviterId, tx);
+      const where = { groupId_userId: { groupId: group.id, userId } };
+      const existing = await tx.groupMember.findUnique({ where });
+      const isApproved = Boolean(existing?.isApproved || group.joinMode !== 'ADMIN_APPROVAL' || inviterIsStaff);
+      await tx.groupInvitation.update({
+        where: { id: invitation.id, status: 'PENDING' },
         data: { status: 'ACCEPTED', respondedAt: now },
-      }),
-      prisma.groupMember.upsert({
-        where: { groupId_userId: { groupId: invitation.groupId, userId } },
-        update: { isApproved: finalApproved },
-        create: {
-          groupId: invitation.groupId,
-          userId,
-          role: invitation.role || 'MEMBER',
-          isApproved: finalApproved,
-        },
-      }),
-    ]);
+      });
+      if (!existing?.isApproved) {
+        await tx.groupMember.upsert({
+          where,
+          update: { isApproved, role: 'MEMBER' },
+          create: { groupId: group.id, userId, role: 'MEMBER', isApproved },
+        });
+      }
+      return isApproved;
+    });
 
     await NotificationService.resolveGroupInviteNotification(
       userId,
@@ -880,8 +844,8 @@ const respondToInvitation = async (
     };
   }
 
-  await db.groupInvitation.update({
-    where: { id: invitation.id },
+  await prisma.groupInvitation.update({
+    where: { id: invitation.id, status: 'PENDING' },
     data: { status: 'DECLINED', respondedAt: now },
   });
 
@@ -906,7 +870,7 @@ const getOrCreateInviteLink = async (
   const group = await prisma.group.findFirst({
     where: { OR: [{ id: groupId }, { slug: groupId }] },
   });
-  if (!group || group.status === 'DELETED') throw new Error('Group not found.');
+  ensureMembershipOpen(group);
 
   const isStaff = await isUserGroupStaff(group, callerUserId);
   const callerMembership = await prisma.groupMember.findUnique({
@@ -957,7 +921,7 @@ const regenerateInviteLink = async (
   const group = await prisma.group.findFirst({
     where: { OR: [{ id: groupId }, { slug: groupId }] },
   });
-  if (!group || group.status === 'DELETED') throw new Error('Group not found.');
+  ensureMembershipOpen(group);
 
   const isStaff = await isUserGroupStaff(group, callerUserId);
   const callerMembership = await prisma.groupMember.findUnique({
@@ -1045,7 +1009,7 @@ const getGroupInvitePreview = async (
     },
   });
 
-  if (!link || !link.group || link.group.status === 'DELETED') {
+  if (!link || !link.group || ['DELETED', 'ARCHIVED'].includes(link.group.status)) {
     return { valid: false, reason: 'This invitation link is invalid or expired.' };
   }
 
@@ -1061,8 +1025,7 @@ const getGroupInvitePreview = async (
     return { valid: false, reason: 'This invitation link has expired.' };
   }
 
-  const inviterIsStaff =
-    link.isStaffLink || (await isUserGroupStaff(link.group, link.createdById));
+  const inviterIsStaff = await isUserGroupStaff(link.group, link.createdById);
   const requiresAdminApproval =
     (link.group as any).joinMode === 'ADMIN_APPROVAL' && !inviterIsStaff;
 
@@ -1106,6 +1069,7 @@ const acceptGroupInviteLink = async (userId: string, inviteToken: string) => {
   if (!link || !link.group || link.group.status === 'DELETED') {
     throw new Error('This invitation link is invalid.');
   }
+  ensureMembershipOpen(link.group);
   if (link.revokedAt) {
     throw new Error('This invitation link has been revoked.');
   }
@@ -1123,25 +1087,28 @@ const acceptGroupInviteLink = async (userId: string, inviteToken: string) => {
     return { status: 'PENDING_APPROVAL', isApproved: false, groupSlug: link.group.slug };
   }
 
-  const inviterIsStaff =
-    link.isStaffLink || (await isUserGroupStaff(link.group, link.createdById));
-  const shouldApproveDirectly =
-    (link.group as any).joinMode !== 'ADMIN_APPROVAL' || inviterIsStaff;
-
-  await prisma.$transaction([
-    prisma.groupMember.create({
+  const shouldApproveDirectly = await prisma.$transaction(async (tx) => {
+    const group = await lockOpenGroup(tx, link.groupId);
+    const currentLink = await tx.groupInviteLink.findUnique({
+      where: { id: link.id, revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+    });
+    if (!currentLink) throw new Error('This invitation link is no longer active.');
+    const inviterIsStaff = await isUserGroupStaff(group, currentLink.createdById, tx);
+    const isApproved = group.joinMode !== 'ADMIN_APPROVAL' || inviterIsStaff;
+    await tx.groupMember.create({
       data: {
-        groupId: link.group.id,
+        groupId: group.id,
         userId,
         role: 'MEMBER',
-        isApproved: shouldApproveDirectly,
+        isApproved,
       },
-    }),
-    db.groupInviteLink.update({
-      where: { id: link.id },
+    });
+    await tx.groupInviteLink.update({
+      where: { id: link.id, revokedAt: null },
       data: { useCount: { increment: 1 } },
-    }),
-  ]);
+    });
+    return isApproved;
+  });
 
   const pendingInvite = await db.groupInvitation.findUnique({
     where: { groupId_inviteeId: { groupId: link.group.id, inviteeId: userId } },
@@ -1303,81 +1270,86 @@ const updateGroupSettings = async (
   groupIdOrSlug: string,
   settings: UpdateGroupSettingsInput
 ) => {
-  const group = await prisma.group.findFirst({
-    where: {
-      OR: [{ id: groupIdOrSlug }, { slug: groupIdOrSlug }],
-    },
-  });
-  if (!group || group.status === 'DELETED') throw new Error('Group not found.');
+  const slug = await prisma.$transaction(async (tx) => {
+    const group = await tx.group.findFirst({
+      where: { OR: [{ id: groupIdOrSlug }, { slug: groupIdOrSlug }] },
+      select: { id: true },
+    });
+    if (!group) throw new Error('Group not found.');
+    await lockGroupRow(tx, group.id);
+    const current = await tx.group.findUnique({ where: { id: group.id } });
+    if (!current || current.status === 'DELETED') throw new Error('Group not found.');
 
-  const callerMembership = await prisma.groupMember.findUnique({
-    where: { groupId_userId: { groupId: group.id, userId: callerUserId } },
-  });
+    const callerMembership = await tx.groupMember.findUnique({
+      where: { groupId_userId: { groupId: group.id, userId: callerUserId } },
+    });
 
-  const isOwner = getEffectiveOwnerId(group) === callerUserId;
-  const isGroupAdmin =
-    isOwner || Boolean(callerMembership?.isApproved && callerMembership.role === 'ADMIN');
+    const isOwner = getEffectiveOwnerId(current) === callerUserId;
+    const isGroupAdmin =
+      isOwner || Boolean(callerMembership?.isApproved && callerMembership.role === 'ADMIN');
 
-  if (!isGroupAdmin) {
-    throw new Error('Only group admins can modify group settings.');
-  }
-
-  if (settings.name !== undefined) {
-    const trimmed = settings.name.trim();
-    if (trimmed.length < 2 || trimmed.length > 120) {
-      throw new Error('Group name must be between 2 and 120 characters.');
+    if (!isGroupAdmin) {
+      throw new Error('Only group admins can modify group settings.');
     }
-  }
 
-  if (settings.privacy !== undefined && !['PUBLIC', 'PRIVATE'].includes(settings.privacy)) {
-    throw new Error('Invalid group privacy setting.');
-  }
+    if (settings.name !== undefined) {
+      const trimmed = settings.name.trim();
+      if (trimmed.length < 2 || trimmed.length > 120) {
+        throw new Error('Group name must be between 2 and 120 characters.');
+      }
+    }
 
-  if (
-    settings.discoverability !== undefined &&
-    !['VISIBLE', 'HIDDEN'].includes(settings.discoverability)
-  ) {
-    throw new Error('Invalid discoverability setting.');
-  }
+    if (settings.privacy !== undefined && !['PUBLIC', 'PRIVATE'].includes(settings.privacy)) {
+      throw new Error('Invalid group privacy setting.');
+    }
 
-  if (
-    settings.joinMode !== undefined &&
-    !['DIRECT', 'ADMIN_APPROVAL'].includes(settings.joinMode)
-  ) {
-    throw new Error('Invalid join mode setting.');
-  }
+    if (
+      settings.discoverability !== undefined &&
+      !['VISIBLE', 'HIDDEN'].includes(settings.discoverability)
+    ) {
+      throw new Error('Invalid discoverability setting.');
+    }
 
-  if (
-    settings.challengeCreatorPolicy !== undefined &&
-    !['STAFF', 'MEMBERS'].includes(settings.challengeCreatorPolicy)
-  ) {
-    throw new Error('Invalid challenge creator policy.');
-  }
+    if (
+      settings.joinMode !== undefined &&
+      !['DIRECT', 'ADMIN_APPROVAL'].includes(settings.joinMode)
+    ) {
+      throw new Error('Invalid join mode setting.');
+    }
 
-  await prisma.group.update({
-    where: { id: group.id },
-    data: {
-      name: settings.name !== undefined ? settings.name.trim() : undefined,
-      description: settings.description !== undefined ? settings.description : undefined,
-      coverImage: settings.coverImage !== undefined ? settings.coverImage : undefined,
-      avatar: settings.avatar !== undefined ? settings.avatar : undefined,
-      privacy: settings.privacy !== undefined ? settings.privacy : undefined,
-      discoverability:
-        settings.discoverability !== undefined ? settings.discoverability : undefined,
-      joinMode: settings.joinMode !== undefined ? settings.joinMode : undefined,
-      requiresPostApproval:
-        settings.requiresPostApproval !== undefined
-          ? Boolean(settings.requiresPostApproval)
-          : undefined,
-      challengeCreatorPolicy:
-        settings.challengeCreatorPolicy !== undefined
-          ? settings.challengeCreatorPolicy
-          : undefined,
-      version: { increment: 1 },
-    } as any,
+    if (
+      settings.challengeCreatorPolicy !== undefined &&
+      !['STAFF', 'MEMBERS'].includes(settings.challengeCreatorPolicy)
+    ) {
+      throw new Error('Invalid challenge creator policy.');
+    }
+
+    await tx.group.update({
+      where: { id: group.id },
+      data: {
+        name: settings.name !== undefined ? settings.name.trim() : undefined,
+        description: settings.description !== undefined ? settings.description : undefined,
+        coverImage: settings.coverImage !== undefined ? settings.coverImage : undefined,
+        avatar: settings.avatar !== undefined ? settings.avatar : undefined,
+        privacy: settings.privacy !== undefined ? settings.privacy : undefined,
+        discoverability:
+          settings.discoverability !== undefined ? settings.discoverability : undefined,
+        joinMode: settings.joinMode !== undefined ? settings.joinMode : undefined,
+        requiresPostApproval:
+          settings.requiresPostApproval !== undefined
+            ? Boolean(settings.requiresPostApproval)
+            : undefined,
+        challengeCreatorPolicy:
+          settings.challengeCreatorPolicy !== undefined
+            ? settings.challengeCreatorPolicy
+            : undefined,
+        version: { increment: 1 },
+      } as any,
+    });
+    return current.slug;
   });
 
-  return await getGroupBySlug(group.slug, callerUserId);
+  return await getGroupBySlug(slug, callerUserId);
 };
 
 const transferGroupOwnership = async (
@@ -1388,8 +1360,7 @@ const transferGroupOwnership = async (
   if (!newOwnerUserId) throw new Error('Target owner user ID is required.');
 
   const updatedSlug = await prisma.$transaction(async (tx) => {
-    const group = await tx.group.findUnique({ where: { id: groupId } });
-    if (!group || group.status === 'DELETED') throw new Error('Group not found.');
+    const group = await lockOpenGroup(tx, groupId);
 
     const effectiveOwnerId = getEffectiveOwnerId(group);
     if (effectiveOwnerId !== callerUserId) {
@@ -1440,62 +1411,69 @@ const updateGroupLifecycle = async (
     throw new Error('Invalid lifecycle action.');
   }
 
-  const group = await prisma.group.findUnique({ where: { id: groupId } });
-  if (!group || group.status === 'DELETED') throw new Error('Group not found.');
+  return prisma.$transaction(async (tx) => {
+    await lockGroupRow(tx, groupId);
+    const group = await tx.group.findUnique({ where: { id: groupId } });
+    if (!group || group.status === 'DELETED') throw new Error('Group not found.');
 
-  const effectiveOwnerId = getEffectiveOwnerId(group);
-  const isOwner = effectiveOwnerId === callerUserId;
+    const effectiveOwnerId = getEffectiveOwnerId(group);
+    const isOwner = effectiveOwnerId === callerUserId;
 
-  const callerMembership = await prisma.groupMember.findUnique({
-    where: { groupId_userId: { groupId, userId: callerUserId } },
-  });
-  const isGroupAdmin =
-    isOwner || Boolean(callerMembership?.isApproved && callerMembership.role === 'ADMIN');
+    const callerMembership = await tx.groupMember.findUnique({
+      where: { groupId_userId: { groupId, userId: callerUserId } },
+    });
+    const isGroupAdmin =
+      isOwner || Boolean(callerMembership?.isApproved && callerMembership.role === 'ADMIN');
 
-  if (action === 'ARCHIVE' || action === 'DELETE') {
-    if (!isOwner) {
-      throw new Error('Only the group owner can archive or delete the group.');
+    if (action === 'ARCHIVE' || action === 'DELETE') {
+      if (!isOwner) {
+        throw new Error('Only the group owner can archive or delete the group.');
+      }
+    } else if (!isGroupAdmin) {
+      throw new Error('Only group admins can pause or resume the group.');
     }
-  } else if (!isGroupAdmin) {
-    throw new Error('Only group admins can pause or resume the group.');
-  }
 
-  const nextStatus =
-    action === 'PAUSE'
-      ? 'PAUSED'
-      : action === 'RESUME'
-      ? 'ACTIVE'
-      : action === 'ARCHIVE'
-      ? 'ARCHIVED'
-      : 'DELETED';
+    if (group.status === 'ARCHIVED' && action === 'PAUSE') {
+      throw new Error('Unarchive this group before pausing it.');
+    }
 
-  const updated = await prisma.group.update({
-    where: { id: groupId },
-    data: {
-      status: nextStatus,
-      archivedAt: action === 'ARCHIVE' || action === 'DELETE' ? new Date() : null,
-      version: { increment: 1 },
-    },
-    include: {
-      owner: { select: { id: true, name: true, image: true } },
-      createdBy: { select: { id: true, name: true, image: true } },
-      _count: {
-        select: {
-          members: { where: { isApproved: true } },
-          posts: { where: { status: 'PUBLISHED' } },
+    const nextStatus =
+      action === 'PAUSE'
+        ? 'PAUSED'
+        : action === 'RESUME'
+        ? 'ACTIVE'
+        : action === 'ARCHIVE'
+        ? 'ARCHIVED'
+        : 'DELETED';
+
+    const updated = await tx.group.update({
+      where: { id: groupId },
+      data: {
+        status: nextStatus,
+        archivedAt: action === 'ARCHIVE' || action === 'DELETE' ? new Date() : null,
+        version: { increment: 1 },
+      },
+      include: {
+        owner: { select: { id: true, name: true, image: true } },
+        createdBy: { select: { id: true, name: true, image: true } },
+        _count: {
+          select: {
+            members: { where: { isApproved: true } },
+            posts: { where: { status: 'PUBLISHED' } },
+          },
         },
       },
-    },
-  });
+    });
 
-  return {
-    ...updated,
-    ownerId: getEffectiveOwnerId(updated),
-    memberCount: updated._count.members,
-    postCount: updated._count.posts,
-    myMembership: callerMembership,
-    canModerate: isGroupAdmin,
-  };
+    return {
+      ...updated,
+      ownerId: getEffectiveOwnerId(updated),
+      memberCount: updated._count.members,
+      postCount: updated._count.posts,
+      myMembership: callerMembership,
+      canModerate: isGroupAdmin,
+    };
+  });
 };
 
 export const GroupService = {

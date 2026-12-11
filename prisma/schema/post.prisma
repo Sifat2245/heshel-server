@@ -33,15 +33,18 @@ model Post {
   poll            Poll?
   hiddenBy        UserHiddenPost[]
   notifications   Notification[]
+  challengeEntries GroupChallengeParticipant[]
 
   isCommentDisabled Boolean   @default(false)
 
   createdAt       DateTime    @default(now())
+  submittedForApprovalAt DateTime?
   updatedAt       DateTime    @updatedAt
   deletedAt       DateTime?
 
   @@index([authorId])
   @@index([groupId])
+  @@index([groupId, status, createdAt, id])
   @@index([audience])
   @@index([deletedAt])
   @@index([createdAt])

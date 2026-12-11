@@ -1,8 +1,16 @@
 import type { GraphQLContext } from '../../../graphql/graphql.types.js';
 import { GroupService, type GroupMembersPageArgs } from '../group.service.js';
+import { listPendingGroupPosts, reviewGroupPost } from '../group-post-review.service.js';
+import { actOnGroupChallenge, listGroupChallenges, saveGroupChallenge, type ChallengeAction, type ChallengeInput } from '../group-challenge.service.js';
 
 export const groupResolvers = {
   Query: {
+    groupChallenges: (_parent: unknown, args: { groupId: string }, context: GraphQLContext) =>
+      listGroupChallenges(args.groupId, context.currentUser?.id),
+    groupPendingPosts: (_parent: unknown, args: { groupId: string; after?: string }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return listPendingGroupPosts(context.currentUser.id, args.groupId, args.after);
+    },
     groups: async (
       _parent: unknown,
       args: { search?: string; myGroups?: boolean },
@@ -92,6 +100,18 @@ export const groupResolvers = {
   },
 
   Mutation: {
+    saveGroupChallenge: (_parent: unknown, args: { groupId: string; challengeId?: string; input: ChallengeInput }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return saveGroupChallenge(context.currentUser.id, args.groupId, args.input, args.challengeId);
+    },
+    actOnGroupChallenge: (_parent: unknown, args: { groupId: string; challengeId: string; action: ChallengeAction; recipeId?: string }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return actOnGroupChallenge(context.currentUser.id, args.groupId, args.challengeId, args.action, args.recipeId);
+    },
+    reviewGroupPost: (_parent: unknown, args: { groupId: string; postId: string; decision: 'APPROVE' | 'REJECT' }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return reviewGroupPost(context.currentUser.id, args.groupId, args.postId, args.decision);
+    },
     createGroup: async (
       _parent: unknown,
       args: {

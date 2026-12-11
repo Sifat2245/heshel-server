@@ -28,9 +28,9 @@ const getGroupBySlug = CatchAsync(async (req: Request, res: Response) => {
   const slug = req.params.slug as string;
   const result = await GroupService.getGroupBySlug(slug, req.user?.id, req.user?.role);
   sendResponse(res, {
-    statusCode: 200,
-    success: true,
-    message: 'Group details retrieved successfully.',
+    statusCode: result ? 200 : 404,
+    success: Boolean(result),
+    message: result ? 'Group details retrieved successfully.' : 'Group not found.',
     data: result,
   });
 });

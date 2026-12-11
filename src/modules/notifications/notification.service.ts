@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { visiblePosts } from '../posts/post-visibility.js';
+import { groupStaffWhere } from '../groups/group-visibility.js';
 import prisma from '../../lib/prisma.js';
 import { emitToUser } from '../../realtime/socket.js';
 
@@ -9,6 +10,7 @@ export type NotificationKind =
   | 'GROUP_INVITE'
   | 'GROUP_JOIN_REQUEST'
   | 'GROUP_JOIN_APPROVED'
+  | 'GROUP_POST_REVIEW'
   | 'POST_LIKE'
   | 'COMMENT_LIKE'
   | 'POST_COMMENT'
@@ -111,6 +113,12 @@ const notificationInclude = {
   },
 };
 
+const pendingReviewVisibility = (userId: string): Prisma.PostWhereInput => ({
+  status: 'PENDING_APPROVAL',
+  deletedAt: null,
+  group: { status: { in: ['ACTIVE', 'PAUSED'] }, ...groupStaffWhere(userId) },
+});
+
 const createAndEmit = async (params: {
   recipientId: string;
   actorId?: string | null;
@@ -135,7 +143,10 @@ const createAndEmit = async (params: {
   if (actorId && (await isBlockedBetween(recipientId, actorId))) return null;
 
   if (params.postId && !await prisma.post.findFirst({
-    where: { id: params.postId, ...visiblePosts(recipientId) },
+    where: {
+      id: params.postId,
+      ...(params.type === 'GROUP_POST_REVIEW' ? pendingReviewVisibility(recipientId) : visiblePosts(recipientId)),
+    },
     select: { id: true },
   })) return null;
 
@@ -174,7 +185,10 @@ const listForUser = async (userId: string, limit = 40) => {
       recipientId: userId,
       dismissedAt: null,
       AND: [
-        { OR: [{ postId: null }, { post: visiblePosts(userId) }] },
+        { OR: [
+          { type: 'GROUP_POST_REVIEW', post: pendingReviewVisibility(userId) },
+          { type: { not: 'GROUP_POST_REVIEW' }, OR: [{ postId: null }, { post: visiblePosts(userId) }] },
+        ] },
         { OR: [{ actorId: null }, { actor: {
           isBanned: false,
           deletedAt: null,
@@ -470,6 +484,56 @@ const notifyGroupJoinApproved = async (
     actionable: false,
     groupId: group.id,
     metadata: { groupName: group.name, groupSlug: group.slug },
+  });
+};
+
+type ReviewGroup = { id: string; name: string; slug: string };
+type ReviewPost = { id: string; authorId: string };
+
+const notifyGroupPostPending = async (post: ReviewPost, group: ReviewGroup) => {
+  const row = await prisma.group.findUnique({
+    where: { id: group.id },
+    select: {
+      ownerId: true,
+      createdById: true,
+      members: { where: { isApproved: true, role: { in: ['ADMIN', 'MODERATOR'] } }, select: { userId: true } },
+    },
+  });
+  if (!row) return;
+  const recipients = new Set(row.members.map((member) => member.userId));
+  const ownerId = row.ownerId ?? row.createdById;
+  if (ownerId) recipients.add(ownerId);
+  await Promise.all(Array.from(recipients, (recipientId) => createAndEmit({
+    recipientId,
+    actorId: post.authorId,
+    type: 'GROUP_POST_REVIEW',
+    aggregateKey: `GROUP_POST_REVIEW:${post.id}`,
+    message: `submitted a post for review in ${group.name}.`,
+    link: `/group/${group.slug}/manage/pending-posts`,
+    iconType: 'INVITE',
+    groupId: group.id,
+    postId: post.id,
+  })));
+};
+
+const resolveGroupPostReview = async (post: ReviewPost, group: ReviewGroup, decision: 'APPROVE' | 'REJECT') => {
+  const now = new Date();
+  const rows = await prisma.notification.updateManyAndReturn({
+    where: { postId: post.id, type: 'GROUP_POST_REVIEW', dismissedAt: null },
+    data: { dismissedAt: now, readAt: now },
+    select: { id: true, recipientId: true },
+  });
+  for (const row of rows) emitToUser(row.recipientId, 'notification:dismissed', { id: row.id });
+
+  await createAndEmit({
+    recipientId: post.authorId,
+    type: 'SYSTEM',
+    aggregateKey: `GROUP_POST_DECISION:${post.id}`,
+    message: `Your post in ${group.name} was ${decision === 'APPROVE' ? 'approved' : 'declined'}.`,
+    link: decision === 'APPROVE' ? `/post/${post.id}` : undefined,
+    iconType: 'INVITE',
+    groupId: group.id,
+    postId: decision === 'APPROVE' ? post.id : undefined,
   });
 };
 
@@ -864,6 +928,8 @@ export const NotificationService = {
   resolveGroupInviteNotification,
   notifyGroupJoinRequest,
   notifyGroupJoinApproved,
+  notifyGroupPostPending,
+  resolveGroupPostReview,
   notifyPostLike,
   handlePostUnlike,
   removeLikeActor,

@@ -23,12 +23,45 @@ model Group {
   inviteLinks            GroupInviteLink[]
   posts                  Post[]
   notifications          Notification[]
+  challenges             GroupChallenge[]
 
   createdAt              DateTime               @default(now())
   updatedAt              DateTime               @updatedAt
 
   @@index([status, discoverability, createdAt])
   @@index([ownerId])
+}
+
+model GroupChallenge {
+  id           String                      @id @default(cuid())
+  groupId      String
+  group        Group                       @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  authorId     String?
+  author       User?                       @relation(fields: [authorId], references: [id], onDelete: SetNull)
+  title        String
+  description  String                     @db.Text
+  rules        String                      @db.Text
+  endsAt       DateTime?
+  closed       Boolean                     @default(false)
+  deletedAt    DateTime?
+  createdAt    DateTime                    @default(now())
+  participants GroupChallengeParticipant[]
+
+  @@index([groupId, deletedAt, createdAt])
+}
+
+model GroupChallengeParticipant {
+  challengeId String
+  challenge   GroupChallenge @relation(fields: [challengeId], references: [id], onDelete: Cascade)
+  userId      String
+  user        User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  recipeId    String?
+  recipe      Post?          @relation(fields: [recipeId], references: [id], onDelete: SetNull)
+  withdrawnAt DateTime?
+
+  @@id([challengeId, userId])
+  @@index([userId])
+  @@index([recipeId])
 }
 
 model GroupMember {

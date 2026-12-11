@@ -4,6 +4,7 @@ import prisma from '../../lib/prisma.js';
 import { paginationUtils } from '../../shared/pagination/pagination.js';
 import { FriendsService } from '../friends/friends.service.js';
 import { NotificationService } from '../notifications/notification.service.js';
+import { lockGroupRow } from '../groups/group-visibility.js';
 
 const db = prisma as any;
 
@@ -424,7 +425,7 @@ const getPostById = async (id: string, currentUserId?: string, includeComments =
   };
 };
 
-const createPost = async (authorId: string, postData: any, userRole: string, originalPostId?: string) => {
+const createPost = async (authorId: string, postData: any, _userRole: string, originalPostId?: string) => {
   const {
     postType = 'CASUAL',
     audience = 'PUBLIC',
@@ -453,36 +454,6 @@ const createPost = async (authorId: string, postData: any, userRole: string, ori
       : [];
 
   const primaryImage = resolvedImages[0] || image || null;
-
-  let status: 'PUBLISHED' | 'PENDING_APPROVAL' = 'PUBLISHED';
-
-  if (groupId) {
-    const group = await prisma.group.findUnique({
-      where: { id: groupId },
-      include: {
-        members: {
-          where: { userId: authorId },
-        },
-      },
-    });
-
-    if (!group || group.status === 'DELETED') throw new Error('Target group not found.');
-    if (group.status === 'PAUSED') {
-      throw new Error('This group is currently paused and not accepting new posts.');
-    }
-    if (group.status === 'ARCHIVED') {
-      throw new Error('This group has been archived.');
-    }
-
-    const membership = group.members[0];
-    if (!membership || !membership.isApproved) {
-      throw new Error('You are not an approved member of this group.');
-    }
-
-    if (group.requiresPostApproval && membership.role === 'MEMBER' && userRole !== 'ADMIN') {
-      status = 'PENDING_APPROVAL';
-    }
-  }
 
   if (postType === 'RECIPE' && (!title || !ingredients || !instructions)) {
     throw new Error('Recipe title, ingredients, and step instructions are required.');
@@ -527,7 +498,7 @@ const createPost = async (authorId: string, postData: any, userRole: string, ori
     ),
   ]);
 
-  const newPost = await prisma.post.create({
+  const writePost = (client: Prisma.TransactionClient, status: 'PUBLISHED' | 'PENDING_APPROVAL') => client.post.create({
     data: {
       authorId,
       groupId: groupId || null,
@@ -599,8 +570,31 @@ const createPost = async (authorId: string, postData: any, userRole: string, ori
     },
   });
 
+  const newPost = groupId
+    ? await prisma.$transaction(async (tx) => {
+        await lockGroupRow(tx, groupId);
+        const group = await tx.group.findUnique({
+          where: { id: groupId },
+          select: {
+            status: true, ownerId: true, createdById: true, requiresPostApproval: true,
+            members: { where: { userId: authorId, isApproved: true }, select: { role: true } },
+          },
+        });
+        if (!group || group.status === 'DELETED') throw new Error('Target group not found.');
+        if (group.status === 'PAUSED') throw new Error('This group is currently paused and not accepting new posts.');
+        if (group.status === 'ARCHIVED') throw new Error('This group has been archived.');
+        const member = group.members[0];
+        if (!member) throw new Error('You are not an approved member of this group.');
+        const isOwner = (group.ownerId ?? group.createdById) === authorId;
+        return writePost(tx, group.requiresPostApproval && !isOwner && member.role === 'MEMBER'
+          ? 'PENDING_APPROVAL' : 'PUBLISHED');
+      })
+    : await writePost(prisma, 'PUBLISHED');
+
   if (newPost.status === 'PUBLISHED') {
     await NotificationService.notifyPostMentions(newPost).catch(console.error);
+  } else if (newPost.group) {
+    await NotificationService.notifyGroupPostPending(newPost, newPost.group).catch(console.error);
   }
   const [withRole] = await attachAuthorGroupRoles([newPost], authorId);
   return withRole;

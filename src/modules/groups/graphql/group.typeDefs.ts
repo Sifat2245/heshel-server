@@ -163,6 +163,46 @@ export const groupTypeDefs = /* GraphQL */ `
     status: String!
   }
 
+  type PendingGroupPostPollOption { text: String! }
+  type PendingGroupPostPoll { question: String!, options: [PendingGroupPostPollOption!]! }
+  type PendingGroupPost {
+    id: ID!
+    originalPostId: ID
+    postType: String!
+    title: String
+    caption: String
+    image: String
+    images: [String!]!
+    ingredients: [String!]!
+    instructions: [String!]!
+    createdAt: String!
+    author: GroupMemberUser!
+    poll: PendingGroupPostPoll
+  }
+  type PendingGroupPostsPage { nodes: [PendingGroupPost!]!, endCursor: ID }
+  enum GroupPostReviewDecision { APPROVE REJECT }
+  type GroupChallengeRecipe { id: ID!, title: String, image: String }
+  type GroupChallengeEntry { userId: ID!, recipeId: ID!, recipe: GroupChallengeRecipe! }
+  type GroupChallenge {
+    id: ID!
+    authorId: ID
+    title: String!
+    description: String!
+    rules: String!
+    createdAt: String!
+    endsAt: String
+    closed: Boolean!
+    participants: [ID!]!
+    people: [GroupMemberUser!]!
+    entries: [GroupChallengeEntry!]!
+  }
+  input GroupChallengeInput { title: String!, description: String!, rules: String, endsAt: String }
+  enum GroupChallengeAction { CLOSE REOPEN DELETE JOIN LEAVE SUBMIT_RECIPE }
+  extend type Query {
+    groupPendingPosts(groupId: ID!, after: ID): PendingGroupPostsPage!
+    groupChallenges(groupId: ID!): [GroupChallenge!]!
+  }
+
   type Mutation {
     createGroup(
       name: String!
@@ -189,6 +229,9 @@ export const groupTypeDefs = /* GraphQL */ `
     updateGroupSettings(groupId: ID!, input: UpdateGroupSettingsInput!): Group!
     transferGroupOwnership(groupId: ID!, newOwnerUserId: ID!): Group!
     updateGroupLifecycle(groupId: ID!, action: String!): Group!
+    reviewGroupPost(groupId: ID!, postId: ID!, decision: GroupPostReviewDecision!): Boolean!
+    saveGroupChallenge(groupId: ID!, challengeId: ID, input: GroupChallengeInput!): Boolean!
+    actOnGroupChallenge(groupId: ID!, challengeId: ID!, action: GroupChallengeAction!, recipeId: ID): Boolean!
   }
 `;
 

@@ -2,6 +2,7 @@ import prisma from '../../lib/prisma.js';
 import { FriendsService } from '../friends/friends.service.js';
 import { groupPostAccess } from '../posts/post-visibility.js';
 import { PostService } from '../posts/post.service.js';
+import { discoverableGroups } from '../groups/group-visibility.js';
 
 export interface PostSearchFilters {
   recentPosts?: boolean;
@@ -52,7 +53,7 @@ export class SearchService {
         : [],
       groupIdsToFetch.length > 0
         ? prisma.group.findMany({
-            where: { id: { in: groupIdsToFetch } },
+            where: { id: { in: groupIdsToFetch }, AND: [discoverableGroups(userId)] },
             select: {
               id: true,
               name: true,
@@ -67,7 +68,7 @@ export class SearchService {
     const userMap = new Map<string, any>(users.map((u: any) => [u.id, u] as [string, any]));
     const groupMap = new Map<string, any>(groups.map((g: any) => [g.id, g] as [string, any]));
 
-    return items.map((item) => {
+    return items.filter((item) => item.targetType !== 'GROUP' || (item.targetId && groupMap.has(item.targetId))).map((item) => {
       let resolvedUser = null;
       let resolvedGroup = null;
 
@@ -231,6 +232,7 @@ export class SearchService {
       }),
       prisma.group.findMany({
         where: {
+          AND: [discoverableGroups(currentUserId)],
           OR: [
             { name: { contains: q, mode: 'insensitive' } },
             { slug: { contains: q, mode: 'insensitive' } },
@@ -374,6 +376,7 @@ export class SearchService {
         }),
         prisma.group.findMany({
           where: {
+            AND: [discoverableGroups(currentUserId)],
             OR: [
               { name: { contains: q, mode: 'insensitive' } },
               { slug: { contains: q, mode: 'insensitive' } },
@@ -576,6 +579,7 @@ export class SearchService {
     }
 
     postWhere.AND.push(groupPostAccess(currentUserId));
+    postWhere.AND.push({ OR: [{ groupId: null }, { group: discoverableGroups(currentUserId) }] });
     const posts = await prisma.post.findMany({
       where: postWhere,
       take: 25,

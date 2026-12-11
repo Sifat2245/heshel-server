@@ -1,5 +1,9 @@
 import type { Prisma } from '@prisma/client';
 
+export async function lockGroupRow(tx: Prisma.TransactionClient, groupId: string) {
+  await tx.$queryRaw`SELECT id FROM "Group" WHERE id = ${groupId} FOR UPDATE`;
+}
+
 export function groupOwnerWhere(userId: string): Prisma.GroupWhereInput {
   return { OR: [{ ownerId: userId }, { ownerId: null, createdById: userId }] };
 }
@@ -9,6 +13,25 @@ export function groupAdminWhere(userId: string): Prisma.GroupWhereInput {
     OR: [
       groupOwnerWhere(userId),
       { members: { some: { userId, isApproved: true, role: 'ADMIN' } } },
+    ],
+  };
+}
+
+export function groupStaffWhere(userId: string): Prisma.GroupWhereInput {
+  return {
+    OR: [
+      groupOwnerWhere(userId),
+      { members: { some: { userId, isApproved: true, role: { in: ['ADMIN', 'MODERATOR'] } } } },
+    ],
+  };
+}
+
+export function discoverableGroups(userId?: string): Prisma.GroupWhereInput {
+  return {
+    status: { in: ['ACTIVE', 'PAUSED'] },
+    OR: [
+      { discoverability: 'VISIBLE' },
+      ...(userId ? [groupOwnerWhere(userId), { members: { some: { userId, isApproved: true } } }] : []),
     ],
   };
 }
