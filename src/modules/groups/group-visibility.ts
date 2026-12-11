@@ -26,9 +26,14 @@ export function groupStaffWhere(userId: string): Prisma.GroupWhereInput {
   };
 }
 
+export function groupViewerNotBanned(userId?: string): Prisma.GroupWhereInput {
+  return userId ? { bans: { none: { userId } } } : {};
+}
+
 export function discoverableGroups(userId?: string): Prisma.GroupWhereInput {
   return {
     status: { in: ['ACTIVE', 'PAUSED'] },
+    ...groupViewerNotBanned(userId),
     OR: [
       { discoverability: 'VISIBLE' },
       ...(userId ? [groupOwnerWhere(userId), { members: { some: { userId, isApproved: true } } }] : []),

@@ -2,12 +2,17 @@ import type { GraphQLContext } from '../../../graphql/graphql.types.js';
 import type { GroupLeadershipRole } from '@prisma/client';
 import { getGroupRules, updateGroupRules, type GroupRulesAcceptance } from '../group-rules.service.js';
 import { inviteGroupLeadership, respondGroupLeadershipInvitation } from '../group-leadership.service.js';
+import { listGroupBans, unbanGroupMember } from '../group-ban.service.js';
 import { GroupService, type GroupMembersPageArgs } from '../group.service.js';
 import { listPendingGroupPosts, reviewGroupPost } from '../group-post-review.service.js';
 import { actOnGroupChallenge, listGroupChallenges, saveGroupChallenge, type ChallengeAction, type ChallengeInput } from '../group-challenge.service.js';
 
 export const groupResolvers = {
   Query: {
+    groupBans: (_parent: unknown, args: { groupId: string; after?: string; search?: string }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return listGroupBans(args.groupId, context.currentUser.id, args.after, args.search);
+    },
     groupChallenges: (_parent: unknown, args: { groupId: string }, context: GraphQLContext) =>
       listGroupChallenges(args.groupId, context.currentUser?.id),
     groupPendingPosts: (_parent: unknown, args: { groupId: string; after?: string }, context: GraphQLContext) => {
@@ -103,6 +108,14 @@ export const groupResolvers = {
   },
 
   Mutation: {
+    banGroupMember: (_parent: unknown, args: { groupId: string; memberId: string }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return GroupService.banMember(context.currentUser.id, args.groupId, args.memberId);
+    },
+    unbanGroupMember: (_parent: unknown, args: { groupId: string; banId: string }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return unbanGroupMember(args.groupId, context.currentUser.id, args.banId);
+    },
     updateGroupRules: (_parent: unknown, args: { groupId: string; version: number; rules: { title: string; body: string }[] }, context: GraphQLContext) => {
       if (!context.currentUser) throw new Error('Authentication required.');
       return updateGroupRules(context.currentUser.id, args.groupId, args.version, args.rules);

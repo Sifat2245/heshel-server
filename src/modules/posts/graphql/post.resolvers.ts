@@ -1,6 +1,7 @@
 import { NotificationService } from '../../notifications/notification.service.js';
 import type { GraphQLContext } from '../../../graphql/graphql.types.js';
 import { groupPostAccess, visiblePosts } from '../post-visibility.js';
+import { assertNotGroupBanned } from '../../groups/group-ban.service.js';
 import { PostService } from '../post.service.js';
 import { FriendsService } from '../../friends/friends.service.js';
 
@@ -761,6 +762,7 @@ export const postResolvers = {
       if (existing.authorId !== context.currentUser.id && context.currentUser.role !== 'ADMIN') {
         throw new Error('Not authorized to edit this post.');
       }
+      if (existing.groupId) await assertNotGroupBanned(existing.groupId, context.currentUser.id, context.prisma);
 
       if (args.input.poll) {
         const existingPoll = await (context.prisma as any).poll.findUnique({

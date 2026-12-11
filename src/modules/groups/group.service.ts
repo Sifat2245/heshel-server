@@ -6,6 +6,7 @@ import { discoverableGroups, groupAdminWhere, groupOwnerWhere, lockGroupRow } fr
 import { NotificationService } from '../notifications/notification.service.js';
 import { getGroupRules, validateGroupRulesAcceptance, type GroupRulesAcceptance } from './group-rules.service.js';
 import { inviteGroupLeadership } from './group-leadership.service.js';
+import { assertNotGroupBanned, canRestrictMember, isGroupBanned } from './group-ban.service.js';
 
 const db = prisma as any;
 
@@ -280,8 +281,9 @@ const getGroupBySlug = async (
 
   let myMembership = null;
   let myPendingInvite = null;
+  let isBannedFromGroup = false;
   if (currentUserId) {
-    [myMembership, myPendingInvite] = await Promise.all([
+    [myMembership, myPendingInvite, isBannedFromGroup] = await Promise.all([
       prisma.groupMember.findUnique({
         where: {
           groupId_userId: {
@@ -300,6 +302,7 @@ const getGroupBySlug = async (
           inviter: { select: { id: true, name: true, image: true } },
         },
       }),
+      isGroupBanned(group.id, currentUserId),
     ]);
   }
 
@@ -321,20 +324,22 @@ const getGroupBySlug = async (
 
   let pendingRequestsCount = 0;
   let pendingPostsCount = 0;
+  let bannedMembersCount = 0;
 
   if (isGroupStaff) {
-    [pendingRequestsCount, pendingPostsCount] = await Promise.all([
+    [pendingRequestsCount, pendingPostsCount, bannedMembersCount] = await Promise.all([
       prisma.groupMember.count({
         where: { groupId: group.id, isApproved: false },
       }),
       prisma.post.count({
         where: { groupId: group.id, status: 'PENDING_APPROVAL', deletedAt: null },
       }),
+      prisma.groupBan.count({ where: { groupId: group.id } }),
     ]);
   }
 
-  const canViewMembers = (group.privacy === 'PUBLIC' && group.discoverability === 'VISIBLE') ||
-    Boolean(myMembership?.isApproved) || isOwner;
+  const canViewMembers = !isBannedFromGroup && ((group.privacy === 'PUBLIC' && group.discoverability === 'VISIBLE') ||
+    Boolean(myMembership?.isApproved) || isOwner);
   const myMembershipStatus = myMembership
     ? myMembership.isApproved
       ? 'APPROVED'
@@ -352,7 +357,7 @@ const getGroupBySlug = async (
     postCount: group._count.posts,
     myMembership,
     myMembershipStatus,
-    myPendingInvite: myPendingInvite
+    myPendingInvite: !isBannedFromGroup && myPendingInvite
       ? {
           id: myPendingInvite.id,
           role: myPendingInvite.role,
@@ -368,6 +373,8 @@ const getGroupBySlug = async (
     canModerate: isGroupStaff,
     pendingRequestsCount,
     pendingPostsCount,
+    bannedMembersCount,
+    isBannedFromGroup,
   };
 };
 
@@ -381,7 +388,7 @@ export interface GroupMembersPageArgs {
 
 const getMembersPage = async (args: GroupMembersPageArgs, viewerId?: string) => {
   const group = await prisma.group.findUnique({
-    where: { id: args.groupId },
+    where: { id: args.groupId, ...(viewerId ? { bans: { none: { userId: viewerId } } } : {}) },
     select: {
       createdById: true, ownerId: true, privacy: true, discoverability: true, status: true,
       members: viewerId ? { where: { userId: viewerId, isApproved: true }, select: { role: true } } : false,
@@ -479,6 +486,7 @@ const joinGroup = async (userId: string, groupIdOrSlug: string, acceptance?: Gro
 
   const membership = await prisma.$transaction(async (tx) => {
     const current = await lockOpenGroup(tx, group.id);
+    await assertNotGroupBanned(group.id, userId, tx);
     if (current.discoverability === 'HIDDEN') throw new Error('You need an invitation to join this group.');
     const rules = await validateGroupRulesAcceptance(tx, current, acceptance);
     return tx.groupMember.create({
@@ -526,6 +534,7 @@ const handleJoinRequest = async (
     const targetMember = await tx.groupMember.findFirst({ where });
     if (!targetMember) throw new Error('Membership request not found in this group.');
 
+    if (action === 'APPROVE') await assertNotGroupBanned(groupId, targetMember.userId, tx);
     const member = action === 'APPROVE'
       ? await tx.groupMember.update({ where, data: { isApproved: true, role: 'MEMBER' } })
       : await tx.groupMember.delete({ where });
@@ -600,13 +609,13 @@ const updateMemberRole = async (
   });
 };
 
-const removeMember = async (
+const removeOrBanMember = async (
   callerUserId: string,
-  _callerRole: string,
   groupId: string,
-  memberId: string
+  memberId: string,
+  ban: boolean,
 ) => {
-  return await prisma.$transaction(async (tx) => {
+  const invitations = await prisma.$transaction(async (tx) => {
     const group = await lockOpenGroup(tx, groupId);
 
     const effectiveOwnerId = getEffectiveOwnerId(group);
@@ -616,39 +625,57 @@ const removeMember = async (
       where: { groupId_userId: { groupId, userId: callerUserId } },
     });
 
-    const isGroupAdmin =
-      isOwner || Boolean(callerMembership?.isApproved && callerMembership.role === 'ADMIN');
-    const isGroupMod = Boolean(callerMembership?.isApproved && callerMembership.role === 'MODERATOR');
-
-    if (!isGroupAdmin && !isGroupMod) {
-      throw new Error('Only group admins and moderators can remove members.');
-    }
+    const actorRole = isOwner ? 'OWNER' : callerMembership?.isApproved ? callerMembership.role : 'MEMBER';
+    if (actorRole === 'MEMBER') throw new Error('Only group admins and moderators can remove or ban members.');
 
     const targetMember = await tx.groupMember.findUnique({ where: { id: memberId } });
-    if (!targetMember || targetMember.groupId !== groupId) {
+    if (!targetMember || targetMember.groupId !== groupId || (ban && !targetMember.isApproved)) {
       throw new Error('Member not found in this group.');
     }
 
     if (targetMember.userId === effectiveOwnerId) {
-      throw new Error('Cannot remove the group owner.');
+      throw new Error('The group owner cannot be removed or banned.');
     }
 
     if (targetMember.userId === callerUserId) {
-      throw new Error('Use Leave Group to remove yourself.');
+      throw new Error('Use Leave Group to leave the group.');
     }
 
-    if (targetMember.role === 'ADMIN' && !isOwner) {
-      throw new Error('Only the group owner can remove another admin.');
-    }
-
-    if (isGroupMod && !isGroupAdmin && targetMember.role !== 'MEMBER') {
-      throw new Error('Moderators can only remove regular members.');
+    if (!canRestrictMember(actorRole, targetMember.role)) {
+      throw new Error('Your group role does not allow you to remove or ban this member.');
     }
 
     await tx.groupMember.delete({ where: { id: memberId } });
-    return true;
+    if (!ban) return [];
+
+    await tx.groupBan.create({
+      data: { groupId, userId: targetMember.userId, bannedById: callerUserId, formerRole: targetMember.role },
+    });
+    const now = new Date();
+    await tx.groupInviteLink.updateMany({
+      where: { groupId, createdById: targetMember.userId, revokedAt: null },
+      data: { revokedAt: now },
+    });
+    return tx.groupInvitation.updateManyAndReturn({
+      where: {
+        groupId,
+        status: 'PENDING',
+        OR: [{ inviteeId: targetMember.userId }, { inviterId: targetMember.userId }],
+      },
+      data: { status: 'CANCELLED', respondedAt: now },
+      select: { id: true, inviteeId: true },
+    });
   });
+  await Promise.all(invitations.map(({ id, inviteeId }) =>
+    NotificationService.resolveGroupInviteNotification(inviteeId, id, 'CANCELLED').catch(console.error)));
+  return true;
 };
+
+const removeMember = (callerUserId: string, _callerRole: string, groupId: string, memberId: string) =>
+  removeOrBanMember(callerUserId, groupId, memberId, false);
+
+const banMember = (callerUserId: string, groupId: string, memberId: string) =>
+  removeOrBanMember(callerUserId, groupId, memberId, true);
 
 const addMember = async (
   callerUserId: string,
@@ -660,6 +687,7 @@ const addMember = async (
   if (role !== 'MEMBER') throw new Error('Send a leadership invitation to change a member’s role.');
   return prisma.$transaction(async (tx) => {
     const group = await lockOpenGroup(tx, groupId);
+    await assertNotGroupBanned(groupId, userId, tx);
     if (group.discoverability === 'HIDDEN' || group.joinMode === 'ADMIN_APPROVAL' || (await getGroupRules(group, tx)).length) {
       throw new Error('Send a group invitation so this person can complete the joining process.');
     }
@@ -740,6 +768,8 @@ const inviteMember = async (
 
   const invitation = await prisma.$transaction(async (tx) => {
     await lockOpenGroup(tx, groupId);
+    await assertNotGroupBanned(groupId, callerUserId, tx);
+    await assertNotGroupBanned(groupId, inviteeId, tx);
     return tx.groupInvitation.upsert({
       where: { groupId_inviteeId: { groupId, inviteeId } },
       update: {
@@ -806,6 +836,7 @@ const respondToInvitation = async (
   if (action === 'ACCEPT') {
     const result = await prisma.$transaction(async (tx) => {
       const group = await lockOpenGroup(tx, invitation.groupId);
+      await assertNotGroupBanned(group.id, userId, tx);
       const inviterIsStaff = await isUserGroupStaff(group, invitation.inviterId, tx);
       const where = { groupId_userId: { groupId: group.id, userId } };
       const existing = await tx.groupMember.findUnique({ where });
@@ -862,49 +893,53 @@ const getOrCreateInviteLink = async (
   callerRole: string,
   groupId: string
 ) => {
-  const group = await prisma.group.findFirst({
+  const groupRef = await prisma.group.findFirst({
     where: { OR: [{ id: groupId }, { slug: groupId }] },
   });
-  ensureMembershipOpen(group);
+  ensureMembershipOpen(groupRef);
 
-  const isStaff = await isUserGroupStaff(group, callerUserId);
-  const callerMembership = await prisma.groupMember.findUnique({
-    where: { groupId_userId: { groupId: group.id, userId: callerUserId } },
-  });
-  const isMember = isStaff || Boolean(callerMembership?.isApproved) || callerRole === 'ADMIN';
-  if (!isMember) {
-    throw new Error('You must be a group member to create an invite link.');
-  }
-
-  const now = new Date();
-  const existing = await db.groupInviteLink.findFirst({
-    where: {
-      groupId: group.id,
-      createdById: callerUserId,
-      revokedAt: null,
-      OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
-    },
-    orderBy: { createdAt: 'desc' },
-  });
-
-  if (existing) {
-    // Keep isStaffLink aligned with caller's current staff permission
-    if (existing.isStaffLink !== isStaff) {
-      return await db.groupInviteLink.update({
-        where: { id: existing.id },
-        data: { isStaffLink: isStaff },
-      });
+  return prisma.$transaction(async (tx) => {
+    const group = await lockOpenGroup(tx, groupRef.id);
+    await assertNotGroupBanned(group.id, callerUserId, tx);
+    const isStaff = await isUserGroupStaff(group, callerUserId, tx);
+    const callerMembership = await tx.groupMember.findUnique({
+      where: { groupId_userId: { groupId: group.id, userId: callerUserId } },
+    });
+    const isMember = isStaff || Boolean(callerMembership?.isApproved) || callerRole === 'ADMIN';
+    if (!isMember) {
+      throw new Error('You must be a group member to create an invite link.');
     }
-    return existing;
-  }
 
-  return await db.groupInviteLink.create({
-    data: {
-      groupId: group.id,
-      createdById: callerUserId,
-      token: crypto.randomBytes(18).toString('base64url'),
-      isStaffLink: isStaff,
-    },
+    const now = new Date();
+    const existing = await tx.groupInviteLink.findFirst({
+      where: {
+        groupId: group.id,
+        createdById: callerUserId,
+        revokedAt: null,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (existing) {
+      // Keep isStaffLink aligned with caller's current staff permission
+      if (existing.isStaffLink !== isStaff) {
+        return await tx.groupInviteLink.update({
+          where: { id: existing.id },
+          data: { isStaffLink: isStaff },
+        });
+      }
+      return existing;
+    }
+
+    return await tx.groupInviteLink.create({
+      data: {
+        groupId: group.id,
+        createdById: callerUserId,
+        token: crypto.randomBytes(18).toString('base64url'),
+        isStaffLink: isStaff,
+      },
+    });
   });
 };
 
@@ -913,33 +948,37 @@ const regenerateInviteLink = async (
   callerRole: string,
   groupId: string
 ) => {
-  const group = await prisma.group.findFirst({
+  const groupRef = await prisma.group.findFirst({
     where: { OR: [{ id: groupId }, { slug: groupId }] },
   });
-  ensureMembershipOpen(group);
+  ensureMembershipOpen(groupRef);
 
-  const isStaff = await isUserGroupStaff(group, callerUserId);
-  const callerMembership = await prisma.groupMember.findUnique({
-    where: { groupId_userId: { groupId: group.id, userId: callerUserId } },
-  });
-  const isMember = isStaff || Boolean(callerMembership?.isApproved) || callerRole === 'ADMIN';
-  if (!isMember) {
-    throw new Error('You must be a group member to regenerate an invite link.');
-  }
+  return prisma.$transaction(async (tx) => {
+    const group = await lockOpenGroup(tx, groupRef.id);
+    await assertNotGroupBanned(group.id, callerUserId, tx);
+    const isStaff = await isUserGroupStaff(group, callerUserId, tx);
+    const callerMembership = await tx.groupMember.findUnique({
+      where: { groupId_userId: { groupId: group.id, userId: callerUserId } },
+    });
+    const isMember = isStaff || Boolean(callerMembership?.isApproved) || callerRole === 'ADMIN';
+    if (!isMember) {
+      throw new Error('You must be a group member to regenerate an invite link.');
+    }
 
-  const now = new Date();
-  await db.groupInviteLink.updateMany({
-    where: { groupId: group.id, createdById: callerUserId, revokedAt: null },
-    data: { revokedAt: now },
-  });
+    const now = new Date();
+    await tx.groupInviteLink.updateMany({
+      where: { groupId: group.id, createdById: callerUserId, revokedAt: null },
+      data: { revokedAt: now },
+    });
 
-  return await db.groupInviteLink.create({
-    data: {
-      groupId: group.id,
-      createdById: callerUserId,
-      token: crypto.randomBytes(18).toString('base64url'),
-      isStaffLink: isStaff,
-    },
+    return await tx.groupInviteLink.create({
+      data: {
+        groupId: group.id,
+        createdById: callerUserId,
+        token: crypto.randomBytes(18).toString('base64url'),
+        isStaffLink: isStaff,
+      },
+    });
   });
 };
 
@@ -1028,6 +1067,9 @@ const getGroupInvitePreview = async (
 
   let membershipStatus: 'APPROVED' | 'PENDING' | 'NONE' = 'NONE';
   if (currentUserId) {
+    if (await isGroupBanned(link.group.id, currentUserId)) {
+      return { valid: false, reason: 'This account is banned from the group.' };
+    }
     const member = await prisma.groupMember.findUnique({
       where: { groupId_userId: { groupId: link.group.id, userId: currentUserId } },
     });
@@ -1088,6 +1130,7 @@ const acceptGroupInviteLink = async (userId: string, inviteToken: string, accept
 
   const { group, membership } = await prisma.$transaction(async (tx) => {
     const group = await lockOpenGroup(tx, link.groupId);
+    await assertNotGroupBanned(group.id, userId, tx);
     const currentLink = await tx.groupInviteLink.findUnique({
       where: { id: link.id, revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
     });
@@ -1115,15 +1158,13 @@ const acceptGroupInviteLink = async (userId: string, inviteToken: string, accept
     where: { groupId_inviteeId: { groupId: link.group.id, inviteeId: userId } },
   });
   if (pendingInvite && pendingInvite.status === 'PENDING') {
-    await db.groupInvitation.update({
-      where: { id: pendingInvite.id },
+    const updated = await prisma.groupInvitation.updateMany({
+      where: { id: pendingInvite.id, status: 'PENDING' },
       data: { status: 'ACCEPTED', respondedAt: new Date() },
     });
-    await NotificationService.resolveGroupInviteNotification(
-      userId,
-      pendingInvite.id,
-      'ACCEPTED'
-    ).catch(() => {});
+    if (updated.count) {
+      await NotificationService.resolveGroupInviteNotification(userId, pendingInvite.id, 'ACCEPTED').catch(() => {});
+    }
   }
 
   await NotificationService.notifyGroupMembership(userId, group, membership).catch(console.error);
@@ -1440,6 +1481,7 @@ export const GroupService = {
   handleJoinRequest,
   updateMemberRole,
   removeMember,
+  banMember,
   addMember,
   inviteMember,
   respondToInvitation,

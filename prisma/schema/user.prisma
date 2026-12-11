@@ -33,6 +33,8 @@ model User {
   createdGroups Group[]       @relation("GroupCreator")
   ownedGroups   Group[]       @relation("GroupOwner")
   groupMembers  GroupMember[]
+  groupBansReceived GroupBan[] @relation("GroupBansReceived")
+  groupBansIssued GroupBan[] @relation("GroupBansIssued")
   groupLeadershipInvitations GroupLeadershipInvitation[]
   groupChallenges GroupChallenge[]
   challengeParticipations GroupChallengeParticipant[]

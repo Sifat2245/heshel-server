@@ -5,6 +5,7 @@ import { paginationUtils } from '../../shared/pagination/pagination.js';
 import { FriendsService } from '../friends/friends.service.js';
 import { NotificationService } from '../notifications/notification.service.js';
 import { lockGroupRow } from '../groups/group-visibility.js';
+import { assertNotGroupBanned } from '../groups/group-ban.service.js';
 
 const db = prisma as any;
 
@@ -1065,11 +1066,12 @@ const togglePollStatus = async (userId: string, userRole: string, pollId: string
   await withLockedPoll(pollId, async (tx) => {
     const poll = await tx.poll.findUniqueOrThrow({
       where: { id: pollId },
-      include: { post: { select: { authorId: true } } },
+      include: { post: { select: { authorId: true, groupId: true } } },
     });
     if (poll.post.authorId !== userId && !['ADMIN', 'MODERATOR'].includes(userRole)) {
       throw new Error('Only the author can change the status of this poll.');
     }
+    if (poll.post.groupId) await assertNotGroupBanned(poll.post.groupId, userId, tx);
 
     const closed = poll.closed || Boolean(poll.expiresAt && poll.expiresAt <= new Date());
     await tx.poll.update({
@@ -1097,13 +1099,14 @@ const updatePoll = async (
     const poll = await tx.poll.findUniqueOrThrow({
       where: { id: pollId },
       include: {
-        post: { select: { authorId: true } },
+        post: { select: { authorId: true, groupId: true } },
         options: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] },
       },
     });
     if (poll.post.authorId !== userId && !['ADMIN', 'MODERATOR'].includes(userRole)) {
       throw new Error('Only the author can update this poll.');
     }
+    if (poll.post.groupId) await assertNotGroupBanned(poll.post.groupId, userId, tx);
 
     const question = input.question?.trim() ?? poll.question;
     if (question.length < 8 || question.length > 200) {

@@ -1,8 +1,9 @@
 import type { Prisma } from '@prisma/client';
-import { groupAdminWhere } from '../groups/group-visibility.js';
+import { groupAdminWhere, groupViewerNotBanned } from '../groups/group-visibility.js';
 
 export function groupPostAccess(viewerId?: string, includeArchived = false): Prisma.PostWhereInput {
-  const activeOrPaused: Prisma.GroupWhereInput = { status: { in: ['ACTIVE', 'PAUSED'] } };
+  const notBanned = groupViewerNotBanned(viewerId);
+  const activeOrPaused: Prisma.GroupWhereInput = { status: { in: ['ACTIVE', 'PAUSED'] }, ...notBanned };
   const allowed: Prisma.PostWhereInput[] = [
     { groupId: null },
     { group: { ...activeOrPaused, privacy: 'PUBLIC' } },
@@ -13,7 +14,7 @@ export function groupPostAccess(viewerId?: string, includeArchived = false): Pri
       members: { some: { userId: viewerId, isApproved: true } },
     } });
     if (includeArchived) {
-      allowed.push({ group: { status: 'ARCHIVED', ...groupAdminWhere(viewerId) } });
+      allowed.push({ group: { status: 'ARCHIVED', ...groupAdminWhere(viewerId), ...notBanned } });
     }
   }
   return { OR: allowed };

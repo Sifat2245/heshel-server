@@ -1,6 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma.js';
-import { groupAdminWhere, groupOwnerWhere, lockGroupRow } from './group-visibility.js';
+import { groupAdminWhere, groupOwnerWhere, groupViewerNotBanned, lockGroupRow } from './group-visibility.js';
 import { visiblePosts } from '../posts/post-visibility.js';
 
 export interface ChallengeInput {
@@ -14,6 +14,7 @@ export type ChallengeAction = 'CLOSE' | 'REOPEN' | 'DELETE' | 'JOIN' | 'LEAVE' |
 
 const activeOrPaused: Prisma.GroupWhereInput = { status: { in: ['ACTIVE', 'PAUSED'] } };
 const challengeGroupAccess = (viewerId?: string): Prisma.GroupWhereInput => ({
+  ...groupViewerNotBanned(viewerId),
   OR: [
     { ...activeOrPaused, privacy: 'PUBLIC', discoverability: 'VISIBLE' },
     ...(viewerId ? [

@@ -27,12 +27,30 @@ model Group {
   challenges             GroupChallenge[]
   rules                  GroupRule[]
   leadershipInvitations  GroupLeadershipInvitation[]
+  bans                   GroupBan[]
 
   createdAt              DateTime               @default(now())
   updatedAt              DateTime               @updatedAt
 
   @@index([status, discoverability, createdAt])
   @@index([ownerId])
+}
+
+model GroupBan {
+  id         String    @id @default(cuid())
+  groupId    String
+  group      Group     @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User      @relation("GroupBansReceived", fields: [userId], references: [id], onDelete: Cascade)
+  bannedById String?
+  bannedBy   User?     @relation("GroupBansIssued", fields: [bannedById], references: [id], onDelete: SetNull)
+  formerRole GroupRole
+  createdAt  DateTime  @default(now())
+
+  @@unique([groupId, userId])
+  @@index([groupId, id])
+  @@index([userId])
+  @@index([bannedById])
 }
 
 model GroupRule {

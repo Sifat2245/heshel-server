@@ -27,6 +27,18 @@ export const groupTypeDefs = /* GraphQL */ `
     moderatorsCount: Int
   }
 
+  type GroupBan {
+    id: ID!
+    user: GroupMemberUser!
+    createdAt: String!
+    canUnban: Boolean!
+  }
+
+  type GroupBansPage {
+    nodes: [GroupBan!]!
+    endCursor: ID
+  }
+
   type GroupPendingInviteSummary {
     id: ID!
     role: String!
@@ -74,6 +86,8 @@ export const groupTypeDefs = /* GraphQL */ `
     canModerate: Boolean
     pendingRequestsCount: Int
     pendingPostsCount: Int
+    bannedMembersCount: Int
+    isBannedFromGroup: Boolean
     createdAt: String
   }
 
@@ -164,6 +178,7 @@ export const groupTypeDefs = /* GraphQL */ `
     groups(search: String, myGroups: Boolean): [Group!]!
     group(slug: String!, memberLimit: Int): Group
     groupMembers(groupId: ID!, first: Int, after: ID, search: String, role: GroupMemberRoleFilter): GroupMembersPage!
+    groupBans(groupId: ID!, after: ID, search: String): GroupBansPage!
     groupJoinRequests(groupId: ID!): [GroupJoinRequestItem!]!
     groupPendingInvitations(groupId: ID!): [GroupPendingInvitationItem!]!
     groupInvitePreview(slug: String!, token: String!): GroupInvitePreview!
@@ -233,6 +248,8 @@ export const groupTypeDefs = /* GraphQL */ `
     handleGroupJoinRequest(groupId: ID!, memberId: ID!, action: String!): Boolean!
     updateGroupMemberRole(groupId: ID!, memberId: ID!, role: String!): GroupMember!
     removeGroupMember(groupId: ID!, memberId: ID!): Boolean!
+    banGroupMember(groupId: ID!, memberId: ID!): Boolean!
+    unbanGroupMember(groupId: ID!, banId: ID!): Boolean!
     addGroupMember(groupId: ID!, userId: ID!, role: String): GroupMember!
     inviteGroupMember(groupId: ID!, userId: ID!, role: String): GroupInvitationResult!
     respondGroupInvitation(invitationId: ID!, action: String!, rulesAcceptance: GroupRulesAcceptanceInput): GroupJoinResult!
