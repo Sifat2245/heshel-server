@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import type { Prisma } from '../../generated/prisma/client.js';
 import crypto from 'node:crypto';
 import prisma from '../../lib/prisma.js';
 import slugify from 'slugify';

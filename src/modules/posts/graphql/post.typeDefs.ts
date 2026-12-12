@@ -53,6 +53,25 @@ export const postTypeDefs = /* GraphQL */ `
     isMember: Boolean
   }
 
+  enum CommentMediaProvider { GIPHY KLIPY }
+
+  type CommentMedia {
+    provider: CommentMediaProvider!
+    id: ID!
+  }
+
+  input CommentMediaInput {
+    provider: CommentMediaProvider!
+    id: ID!
+  }
+
+  type CommentMediaConfig {
+    giphyKey: String
+    klipyKey: String
+    giphyCustomerId: String!
+    klipyCustomerId: String!
+  }
+
   type PostCommentReply {
     id: ID!
     postId: ID!
@@ -60,6 +79,7 @@ export const postTypeDefs = /* GraphQL */ `
     user: PostAuthor
     content: String!
     imageUrl: String
+    media: CommentMedia
     mentionedUserIds: [String!]
     mentionedUsers: [PostAuthor!]
     likeCount: Int
@@ -76,6 +96,7 @@ export const postTypeDefs = /* GraphQL */ `
     parentId: ID
     content: String!
     imageUrl: String
+    media: CommentMedia
     mentionedUserIds: [String!]
     mentionedUsers: [PostAuthor!]
     likeCount: Int
@@ -248,6 +269,7 @@ export const postTypeDefs = /* GraphQL */ `
   }
 
   type Query {
+    commentMediaConfig: CommentMediaConfig
     feed(
       first: Int
       after: String
@@ -281,7 +303,7 @@ export const postTypeDefs = /* GraphQL */ `
     setPostReaction(postId: ID!, reaction: PostReaction): PostReactionSummary!
     toggleCommentLike(commentId: ID!): LikeResult!
     toggleCommentsDisabled(postId: ID!): Post!
-    createComment(postId: ID!, content: String!, parentId: ID, mentionedUserIds: [ID!], imageUrl: String): PostComment!
+    createComment(postId: ID!, content: String!, parentId: ID, mentionedUserIds: [ID!], imageUrl: String, media: CommentMediaInput): PostComment!
     updateComment(id: ID!, content: String!, mentionedUserIds: [ID!]): PostComment!
     deleteComment(id: ID!): Boolean!
     votePoll(pollId: ID!, optionId: ID!): Poll!

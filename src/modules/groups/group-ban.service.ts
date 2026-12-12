@@ -1,4 +1,4 @@
-import type { GroupRole, Prisma } from '@prisma/client';
+import type { GroupRole, Prisma } from '../../generated/prisma/client.js';
 import prisma from '../../lib/prisma.js';
 import { groupStaffWhere, lockGroupRow } from './group-visibility.js';
 

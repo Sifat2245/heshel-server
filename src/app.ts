@@ -1,6 +1,6 @@
 import express, { type Request, type Response } from 'express';
 import helmet from 'helmet';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 import { toNodeHandler } from 'better-auth/node';
 import auth from './lib/auth.js';
 import corsMiddleware from './config/cors.js';

@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import type { Prisma } from '../../generated/prisma/client.js';
 import { groupAdminWhere, groupViewerNotBanned } from '../groups/group-visibility.js';
 
 export function groupPostAccess(viewerId?: string, includeArchived = false): Prisma.PostWhereInput {
@@ -22,13 +22,13 @@ export function groupPostAccess(viewerId?: string, includeArchived = false): Pri
 
 export function visiblePosts(viewerId?: string, includeUnpublished = false): Prisma.PostWhereInput {
   const audience: Prisma.PostWhereInput[] = [
-    { groupId: { not: null } },
     { audience: 'PUBLIC' },
   ];
   const status: Prisma.PostWhereInput[] = [{ status: 'PUBLISHED' }];
 
   if (viewerId) {
     audience.push(
+      { groupId: { not: null } },
       { authorId: viewerId },
       { audience: 'FRIENDS', author: { friendshipsAsLow: { some: { userHighId: viewerId } } } },
       { audience: 'FRIENDS', author: { friendshipsAsHigh: { some: { userLowId: viewerId } } } },

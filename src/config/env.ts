@@ -19,6 +19,8 @@ export interface EnvConfig {
   CLOUDINARY_CLOUD_NAME?: string;
   CLOUDINARY_API_KEY?: string;
   CLOUDINARY_API_SECRET?: string;
+  GIPHY_API_KEY?: string;
+  KLIPY_API_KEY?: string;
   // SMTP Configuration
   SMTP_HOST?: string;
   SMTP_PORT: number;
@@ -61,6 +63,8 @@ export const env: EnvConfig = {
   CLOUDINARY_CLOUD_NAME: process.env.CLOUDINARY_CLOUD_NAME,
   CLOUDINARY_API_KEY: process.env.CLOUDINARY_API_KEY,
   CLOUDINARY_API_SECRET: process.env.CLOUDINARY_API_SECRET,
+  GIPHY_API_KEY: process.env.GIPHY_API_KEY?.trim(),
+  KLIPY_API_KEY: process.env.KLIPY_API_KEY?.trim(),
   SMTP_HOST: process.env.SMTP_HOST,
   SMTP_PORT: parseInt(process.env.SMTP_PORT || '587', 10),
   SMTP_SECURE: process.env.SMTP_SECURE === 'true',

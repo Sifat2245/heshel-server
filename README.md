@@ -25,11 +25,10 @@ The existing source mounts provider authentication under `/api/auth/*`, applicat
 
 ## Development
 
-Install from the repository's lockfile when available, configure the environment required by `src/config/env.ts` and `prisma.config.ts`, and use an isolated development database. Keep environment files and credentials out of version control.
+Use a Node.js version supported by `package.json`, install from the lockfile, and use an isolated development database. Keep environment files and credentials out of version control. Prisma 7 uses `DATABASE_URL` at runtime through the PostgreSQL adapter. Its CLI uses `DIRECT_URL` for migrations when provided.
 
 ```sh
-npm install
-npm run prisma:generate
+npm ci
 npm run dev
 ```
 

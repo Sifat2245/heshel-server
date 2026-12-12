@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { Prisma, type Post } from '@prisma/client';
+import { Prisma, type Post } from '../../generated/prisma/client.js';
 import { groupPostAccess, visiblePosts } from './post-visibility.js';
 import prisma from '../../lib/prisma.js';
 import { paginationUtils } from '../../shared/pagination/pagination.js';
+import { NotFoundError } from '../../shared/errors/app-error.js';
 import { FriendsService } from '../friends/friends.service.js';
 import { NotificationService } from '../notifications/notification.service.js';
 import { lockGroupRow } from '../groups/group-visibility.js';
@@ -91,7 +92,7 @@ const filterOriginalPosts = async <T extends { originalPost?: { id: string } | n
   });
   const visibleIds = new Set(visible.map((post) => post.id));
   return posts.map((post) => post.originalPost && !visibleIds.has(post.originalPost.id)
-    ? { ...post, originalPost: null }
+    ? { ...post, originalPost: null, originalPostId: null }
     : post);
 };
 
@@ -217,7 +218,11 @@ const getFeed = async (query: GetFeedParams, currentUserId?: string) => {
     where.audience = 'PUBLIC';
   }
 
-  where.AND = [...(where.AND || []), groupPostAccess(currentUserId, Boolean(groupId))];
+  where.AND = [
+    ...(where.AND || []),
+    ...(filter === 'PROFILE' ? [{ groupId: null }] : []),
+    groupPostAccess(currentUserId, Boolean(groupId)),
+  ];
 
   const [posts, total] = await Promise.all([
     prisma.post.findMany({
@@ -230,7 +235,7 @@ const getFeed = async (query: GetFeedParams, currentUserId?: string) => {
           select: {
             id: true,
             name: true,
-            email: true,
+            email: Boolean(currentUserId),
             image: true,
             role: true,
           },
@@ -310,7 +315,7 @@ const getPostById = async (id: string, currentUserId?: string, includeComments =
         select: {
           id: true,
           name: true,
-          email: true,
+          email: Boolean(currentUserId),
           image: true,
           role: true,
           bio: true,
@@ -413,7 +418,7 @@ const getPostById = async (id: string, currentUserId?: string, includeComments =
   });
 
   if (!post || post.deletedAt) {
-    throw new Error('Post not found');
+    throw new NotFoundError('Post not found');
   }
 
   const [withRole] = await attachAuthorGroupRoles(
@@ -726,6 +731,11 @@ function commentImageUrl(value?: string | null) {
   throw new Error('Could not use this image. Upload a new image and try again.');
 }
 
+export interface CommentMediaReference {
+  provider: 'GIPHY' | 'KLIPY';
+  id: string;
+}
+
 const createComment = async (
   userId: string,
   postId: string,
@@ -733,10 +743,18 @@ const createComment = async (
   parentId?: string,
   mentionedUserIds: string[] = [],
   image?: string | null,
+  media?: CommentMediaReference | null,
 ) => {
   const text = typeof content === 'string' ? content.trim() : '';
   const imageUrl = commentImageUrl(image);
-  if (!text && !imageUrl) throw new Error('Write a comment or attach an image.');
+  if (media) {
+    const key = media.provider === 'GIPHY' ? env.GIPHY_API_KEY : env.KLIPY_API_KEY;
+    if (!key || !/^[A-Za-z0-9_-]{1,128}$/.test(media.id)) {
+      throw new Error('Choose a GIF or sticker from the picker.');
+    }
+    if (imageUrl) throw new Error('Choose one attachment for your comment.');
+  }
+  if (!text && !imageUrl && !media) throw new Error('Write a comment or add an attachment.');
 
   const post = await prisma.post.findFirst({
     where: { id: postId, ...visiblePosts(userId) },
@@ -769,6 +787,7 @@ const createComment = async (
       parentId: parentId || null,
       content: text,
       ...(imageUrl ? { imageUrl } : {}),
+      ...(media ? { media: { provider: media.provider, id: media.id } } : {}),
       mentionedUserIds: resolvedMentionIds,
     },
     include: {

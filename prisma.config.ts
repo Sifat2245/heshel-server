@@ -8,7 +8,7 @@ export default defineConfig({
     seed: "tsx prisma/seed.ts",
   },
   datasource: {
-    // Client generation can run without a database URL or application secrets
+    // Migrations use the direct connection. The runtime adapter uses DATABASE_URL separately.
     url: process.env.DIRECT_URL || process.env.DATABASE_URL,
   },
 });

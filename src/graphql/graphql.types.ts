@@ -1,5 +1,5 @@
 import type { YogaInitialContext } from 'graphql-yoga';
-import type { PrismaClient, Session } from '@prisma/client';
+import type { PrismaClient, Session } from '../generated/prisma/client.js';
 
 export interface GraphQLUser {
   id: string;

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { Prisma, type PostReaction } from '@prisma/client';
+import { Prisma, type PostReaction } from '../../generated/prisma/client.js';
 import { GraphQLError } from 'graphql';
 import type { GraphQLContext } from '../../graphql/graphql.types.js';
 import prisma from '../../lib/prisma.js';

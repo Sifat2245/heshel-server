@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import type { Prisma } from '../../generated/prisma/client.js';
 import prisma from '../../lib/prisma.js';
 import { NotificationService } from '../notifications/notification.service.js';
 import { visiblePosts } from '../posts/post-visibility.js';

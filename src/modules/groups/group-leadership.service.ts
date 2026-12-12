@@ -1,4 +1,4 @@
-import type { GroupLeadershipRole, GroupRole, Prisma } from '@prisma/client';
+import type { GroupLeadershipRole, GroupRole, Prisma } from '../../generated/prisma/client.js';
 import prisma from '../../lib/prisma.js';
 import { NotificationService } from '../notifications/notification.service.js';
 import { lockGroupRow } from './group-visibility.js';

@@ -4,3 +4,4 @@ node_modules
 .env.production
 .env.*.local
 docs
+/src/generated/prisma/

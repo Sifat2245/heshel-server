@@ -1,5 +1,5 @@
 import type { GraphQLContext } from '../../../graphql/graphql.types.js';
-import type { GroupLeadershipRole } from '@prisma/client';
+import type { GroupLeadershipRole } from '../../../generated/prisma/client.js';
 import { getGroupRules, updateGroupRules, type GroupRulesAcceptance } from '../group-rules.service.js';
 import { inviteGroupLeadership, respondGroupLeadershipInvitation } from '../group-leadership.service.js';
 import { listGroupBans, unbanGroupMember } from '../group-ban.service.js';

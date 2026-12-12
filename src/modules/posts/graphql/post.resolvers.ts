@@ -1,9 +1,12 @@
+import { createHmac } from 'node:crypto';
 import { NotificationService } from '../../notifications/notification.service.js';
 import type { GraphQLContext } from '../../../graphql/graphql.types.js';
 import { groupPostAccess, visiblePosts } from '../post-visibility.js';
-import { PostService, type PostEditContent } from '../post.service.js';
+import { env } from '../../../config/env.js';
+import { NotFoundError } from '../../../shared/errors/app-error.js';
+import { PostService, type CommentMediaReference, type PostEditContent } from '../post.service.js';
 import { FriendsService } from '../../friends/friends.service.js';
-import type { PostReaction } from '@prisma/client';
+import type { PostReaction } from '../../../generated/prisma/client.js';
 import { loadPostReactionSummary, setPostReaction } from '../post-reactions.service.js';
 
 function toBase64(str: string): string {
@@ -112,6 +115,20 @@ const getCommentPage = async (postId: string, args: CommentPageArgs, context: Gr
 
 export const postResolvers = {
   Query: {
+    // These provider keys identify the browser integration. Other environment secrets stay on the server.
+    commentMediaConfig: (_parent: unknown, _args: unknown, context: GraphQLContext) => {
+      const userId = context.currentUser?.id;
+      if (!userId) return null;
+      const customerId = (provider: string) => createHmac('sha256', env.BETTER_AUTH_SECRET)
+        .update(`comment-media:${provider}:${userId}`).digest('hex');
+      return {
+        giphyKey: env.GIPHY_API_KEY || null,
+        klipyKey: env.KLIPY_API_KEY || null,
+        giphyCustomerId: customerId('giphy'),
+        klipyCustomerId: customerId('klipy'),
+      };
+    },
+
     feed: async (
       _parent: unknown,
       args: {
@@ -336,6 +353,7 @@ export const postResolvers = {
 
       where.AND = [
         ...(where.AND || []),
+        ...(upperFilter === 'PROFILE' ? [{ groupId: null }] : []),
         ...(useGroupVisibility
           ? [visiblePosts(currentUserId, true), ...(currentUserId ? [{ hiddenBy: { none: { userId: currentUserId } } }] : [])]
           : [groupPostAccess(currentUserId)]),
@@ -585,8 +603,12 @@ export const postResolvers = {
     },
 
     post: async (_parent: unknown, args: { id: string }, context: GraphQLContext) => {
-      const currentUserId = context.currentUser?.id;
-      return await PostService.getPostById(args.id, currentUserId, false);
+      try {
+        return await PostService.getPostById(args.id, context.currentUser?.id, false);
+      } catch (error) {
+        if (error instanceof NotFoundError) return null;
+        throw error;
+      }
     },
 
     postComments: (_parent: unknown, args: CommentPageArgs & { postId: string }, context: GraphQLContext) =>
@@ -818,7 +840,7 @@ export const postResolvers = {
 
     createComment: async (
       _parent: unknown,
-      args: { postId: string; content: string; parentId?: string; mentionedUserIds?: string[]; imageUrl?: string | null },
+      args: { postId: string; content: string; parentId?: string; mentionedUserIds?: string[]; imageUrl?: string | null; media?: CommentMediaReference | null },
       context: GraphQLContext
     ) => {
       if (!context.currentUser) {
@@ -830,7 +852,8 @@ export const postResolvers = {
         args.content,
         args.parentId,
         args.mentionedUserIds || [],
-        args.imageUrl
+        args.imageUrl,
+        args.media,
       );
     },
 
@@ -850,7 +873,7 @@ export const postResolvers = {
         throw new Error('You can only edit your own comments.');
       }
       const content = args.content.trim();
-      if (!content && !comment.imageUrl) throw new Error('Write a comment or attach an image.');
+      if (!content && !comment.imageUrl && !comment.media) throw new Error('Write a comment or add an attachment.');
       const mentionedUserIds = await NotificationService.resolveMentionedUserIdsFromContent(
         content,
         args.mentionedUserIds ?? comment.mentionedUserIds,
@@ -1067,6 +1090,11 @@ export const postResolvers = {
       });
       return true;
     },
+  },
+
+  PostAuthor: {
+    email: (author: { id: string; email?: string }, _args: unknown, context: GraphQLContext) =>
+      context.currentUser?.id === author.id ? author.email : null,
   },
 
   Post: {

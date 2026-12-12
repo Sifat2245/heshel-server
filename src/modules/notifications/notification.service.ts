@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import type { Prisma } from '../../generated/prisma/client.js';
 import { visiblePosts } from '../posts/post-visibility.js';
 import { groupStaffWhere } from '../groups/group-visibility.js';
 import { pendingGroupPost } from '../groups/group-post-review-policy.js';
@@ -209,10 +209,30 @@ const listForUser = async (userId: string, limit = 40) => {
     },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     take: Math.min(100, Math.max(1, limit)),
-    include: notificationInclude,
   });
 
-  return rows.map(serializeNotification);
+  const actorIds = [...new Set(rows.flatMap((row) => row.actorId ? [row.actorId] : []))];
+  const inviteGroupIds = [...new Set(rows.flatMap((row) =>
+    row.type === 'GROUP_INVITE' && row.actionable && row.groupId ? [row.groupId] : []
+  ))];
+  const [actors, groups] = await Promise.all([
+    actorIds.length ? prisma.user.findMany({
+      where: { id: { in: actorIds } },
+      select: { id: true, name: true, image: true },
+    }) : [],
+    inviteGroupIds.length ? prisma.group.findMany({
+      where: { id: { in: inviteGroupIds } },
+      select: { id: true, slug: true },
+    }) : [],
+  ]);
+  const actorsById = new Map(actors.map((actor) => [actor.id, actor] as const));
+  const groupsById = new Map(groups.map((group) => [group.id, group] as const));
+
+  return rows.map((row) => serializeNotification({
+    ...row,
+    actor: row.actorId ? actorsById.get(row.actorId) : undefined,
+    group: row.groupId ? groupsById.get(row.groupId) : undefined,
+  }));
 };
 
 const markRead = async (userId: string, ids?: string[], all = false) => {
