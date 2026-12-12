@@ -3,6 +3,8 @@ import type { GraphQLContext } from '../../../graphql/graphql.types.js';
 import { groupPostAccess, visiblePosts } from '../post-visibility.js';
 import { PostService, type PostEditContent } from '../post.service.js';
 import { FriendsService } from '../../friends/friends.service.js';
+import type { PostReaction } from '@prisma/client';
+import { loadPostReactionSummary, setPostReaction } from '../post-reactions.service.js';
 
 function toBase64(str: string): string {
   return Buffer.from(str, 'utf-8').toString('base64');
@@ -162,50 +164,38 @@ export const postResolvers = {
         ];
       }
 
-      const myUser = currentUserId && isRankedFeed
-        ? await context.prisma.user.findUnique({
-            where: { id: currentUserId },
-            select: {
-              profile: {
-                select: { city: true, work: true, education: true },
-              },
-            },
-          })
-        : null;
+      const connectionViewerId = currentUserId && (!groupId || ['FRIENDS', 'FOLLOWING', 'GROUPS'].includes(upperFilter))
+        ? currentUserId
+        : undefined;
+      const [myProfile, friendIdsSet, follows, memberships, blocks, hidden] = await Promise.all([
+        currentUserId && isRankedFeed ? context.prisma.userProfile.findUnique({
+          where: { userId: currentUserId },
+          select: { city: true, work: true, education: true },
+        }) : null,
+        connectionViewerId ? FriendsService.getFriendIdsForUser(connectionViewerId) : new Set<string>(),
+        connectionViewerId ? context.prisma.follow.findMany({
+          where: { followerId: connectionViewerId },
+          select: { followingId: true },
+        }) : [],
+        connectionViewerId ? context.prisma.groupMember.findMany({
+          where: { userId: connectionViewerId, isApproved: true },
+          select: { groupId: true },
+        }) : [],
+        currentUserId && !useGroupVisibility ? context.prisma.userBlock.findMany({
+          where: { OR: [{ blockerId: currentUserId }, { blockedId: currentUserId }] },
+          select: { blockerId: true, blockedId: true },
+        }) : [],
+        currentUserId && !useGroupVisibility ? context.prisma.userHiddenPost.findMany({
+          where: { userId: currentUserId },
+          select: { postId: true },
+        }) : [],
+      ]);
 
-      const myCity = myUser?.profile?.city?.trim().toLowerCase();
-      const myWork = myUser?.profile?.work?.trim().toLowerCase();
-      const myEducation = myUser?.profile?.education?.trim().toLowerCase();
-
-      let friendIdsSet = new Set<string>();
-      let followingIds: string[] = [];
-      let myGroupIds: string[] = [];
-      let mutualCountsMap: Map<string, number> | null = null;
-
-      if (currentUserId && (!groupId || ['FRIENDS', 'FOLLOWING', 'GROUPS'].includes(upperFilter))) {
-        const [friendsSet, follows, memberships] = await Promise.all([
-          FriendsService.getFriendIdsForUser(currentUserId),
-          context.prisma.follow.findMany({
-            where: { followerId: currentUserId },
-            select: { followingId: true },
-          }),
-          context.prisma.groupMember.findMany({
-            where: { userId: currentUserId, isApproved: true },
-            select: { groupId: true },
-          }),
-        ]);
-
-        friendIdsSet = friendsSet;
-        followingIds = follows.map((f) => f.followingId);
-        myGroupIds = memberships.map((m) => m.groupId);
-
-        if (isRankedFeed && friendIdsSet.size > 0) {
-          mutualCountsMap = await FriendsService.getMutualCountsMap(
-            friendIdsSet,
-            currentUserId
-          );
-        }
-      }
+      const myCity = myProfile?.city?.trim().toLowerCase();
+      const myWork = myProfile?.work?.trim().toLowerCase();
+      const myEducation = myProfile?.education?.trim().toLowerCase();
+      const followingIds = follows.map((f) => f.followingId);
+      const myGroupIds = memberships.map((m) => m.groupId);
 
       // Explicit Filters handling
       if ((upperFilter === 'FRIENDS' || upperFilter === 'FOLLOWING') && currentUserId) {
@@ -220,49 +210,34 @@ export const postResolvers = {
       }
 
       // Filter out blocked/blocking users
-      if (currentUserId && !useGroupVisibility) {
-        const blocks = await context.prisma.userBlock.findMany({
-          where: {
-            OR: [{ blockerId: currentUserId }, { blockedId: currentUserId }],
-          },
-          select: { blockerId: true, blockedId: true },
-        });
-
-        if (blocks.length > 0) {
-          const blockedIds = blocks.map((b) => (b.blockerId === currentUserId ? b.blockedId : b.blockerId));
-          if (authorId && blockedIds.includes(authorId)) {
-            return {
-              edges: [],
-              pageInfo: {
-                hasNextPage: false,
-                hasPreviousPage: false,
-                startCursor: null,
-                endCursor: null,
-              },
-              totalCount: 0,
-            };
-          }
-          if (where.authorId && typeof where.authorId === 'object' && where.authorId.in) {
-            where.authorId.in = where.authorId.in.filter((id: string) => !blockedIds.includes(id));
-          } else if (!where.authorId) {
-            where.authorId = { notIn: blockedIds };
-          }
+      if (blocks.length > 0) {
+        const blockedIds = blocks.map((b) => (b.blockerId === currentUserId ? b.blockedId : b.blockerId));
+        if (authorId && blockedIds.includes(authorId)) {
+          return {
+            edges: [],
+            pageInfo: {
+              hasNextPage: false,
+              hasPreviousPage: false,
+              startCursor: null,
+              endCursor: null,
+            },
+            totalCount: 0,
+          };
+        }
+        if (where.authorId && typeof where.authorId === 'object' && where.authorId.in) {
+          where.authorId.in = where.authorId.in.filter((id: string) => !blockedIds.includes(id));
+        } else if (!where.authorId) {
+          where.authorId = { notIn: blockedIds };
         }
       }
 
       // Filter out posts hidden by the viewer
-      if (currentUserId && !useGroupVisibility) {
-        const hidden = await context.prisma.userHiddenPost.findMany({
-          where: { userId: currentUserId },
-          select: { postId: true },
-        });
-        if (hidden.length > 0) {
-          const hiddenPostIds = hidden.map((h) => h.postId);
-          if (where.id && typeof where.id === 'object' && where.id.notIn) {
-            where.id.notIn = [...where.id.notIn, ...hiddenPostIds];
-          } else {
-            where.id = { notIn: hiddenPostIds };
-          }
+      if (hidden.length > 0) {
+        const hiddenPostIds = hidden.map((h) => h.postId);
+        if (where.id && typeof where.id === 'object' && where.id.notIn) {
+          where.id.notIn = [...where.id.notIn, ...hiddenPostIds];
+        } else {
+          where.id = { notIn: hiddenPostIds };
         }
       }
 
@@ -425,7 +400,6 @@ export const postResolvers = {
           : false,
         poll: {
           include: {
-            post: { select: { authorId: true } },
             options: {
               include: {
                 votes: { select: { userId: true } },
@@ -451,23 +425,34 @@ export const postResolvers = {
         const eligible = new Set(candidates.map(({ id }) => id));
         rankedIds = remaining.filter((id) => eligible.has(id));
       } else if (isRankedFeed) {
-        const candidates = await context.prisma.post.findMany({
-          where,
-          take: 200,
-          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-          select: {
-            id: true,
-            authorId: true,
-            groupId: true,
-            postType: true,
-            createdAt: true,
-            author: { select: { profile: { select: { city: true, work: true, education: true } } } },
-            _count: { select: { likes: true, comments: true, reposts: true } },
-          },
-        });
+        const [candidates, mutualCountsMap] = await Promise.all([
+          context.prisma.post.findMany({
+            where,
+            take: 200,
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            select: {
+              id: true,
+              authorId: true,
+              groupId: true,
+              postType: true,
+              createdAt: true,
+              _count: { select: { likes: true, comments: true, reposts: true } },
+            },
+          }),
+          currentUserId && friendIdsSet.size > 0
+            ? FriendsService.getMutualCountsMap(friendIdsSet, currentUserId)
+            : null,
+        ]);
+        const profiles = candidates.length && (myCity || myWork || myEducation)
+          ? await context.prisma.userProfile.findMany({
+              where: { userId: { in: [...new Set(candidates.map(({ authorId }) => authorId))] } },
+              select: { userId: true, city: true, work: true, education: true },
+            })
+          : [];
+        const profilesByUser = new Map(profiles.map((profile) => [profile.userId, profile]));
 
         const scoredCandidates = candidates.map((post) => {
-          const authorProfile = post.author?.profile;
+          const authorProfile = profilesByUser.get(post.authorId);
           const authorCity = authorProfile?.city?.trim().toLowerCase();
           const authorWork = authorProfile?.work?.trim().toLowerCase();
           const authorEdu = authorProfile?.education?.trim().toLowerCase();
@@ -786,6 +771,11 @@ export const postResolvers = {
       return await PostService.toggleLike(context.currentUser.id, args.postId);
     },
 
+    setPostReaction: (_parent: unknown, args: { postId: string; reaction?: PostReaction | null }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return setPostReaction(context.currentUser.id, args.postId, args.reaction ?? null);
+    },
+
     toggleCommentsDisabled: async (
       _parent: unknown,
       args: { postId: string },
@@ -828,7 +818,7 @@ export const postResolvers = {
 
     createComment: async (
       _parent: unknown,
-      args: { postId: string; content: string; parentId?: string; mentionedUserIds?: string[] },
+      args: { postId: string; content: string; parentId?: string; mentionedUserIds?: string[]; imageUrl?: string | null },
       context: GraphQLContext
     ) => {
       if (!context.currentUser) {
@@ -839,7 +829,8 @@ export const postResolvers = {
         args.postId,
         args.content,
         args.parentId,
-        args.mentionedUserIds || []
+        args.mentionedUserIds || [],
+        args.imageUrl
       );
     },
 
@@ -851,9 +842,6 @@ export const postResolvers = {
       if (!context.currentUser) {
         throw new Error('Authentication required.');
       }
-      if (!args.content || !args.content.trim()) {
-        throw new Error('Comment content cannot be empty.');
-      }
       const comment = await context.prisma.comment.findFirst({
         where: { id: args.id, post: visiblePosts(context.currentUser.id) },
       });
@@ -861,14 +849,16 @@ export const postResolvers = {
       if (comment.userId !== context.currentUser.id) {
         throw new Error('You can only edit your own comments.');
       }
+      const content = args.content.trim();
+      if (!content && !comment.imageUrl) throw new Error('Write a comment or attach an image.');
       const mentionedUserIds = await NotificationService.resolveMentionedUserIdsFromContent(
-        args.content.trim(),
+        content,
         args.mentionedUserIds ?? comment.mentionedUserIds,
         context.currentUser.id,
       );
       const updated = await context.prisma.comment.update({
         where: { id: args.id },
-        data: { content: args.content.trim(), mentionedUserIds },
+        data: { content, mentionedUserIds },
         include: {
           user: { select: { id: true, name: true, image: true, role: true } },
           replies: {
@@ -1183,6 +1173,8 @@ export const postResolvers = {
     commentCount: (post: any) => post.commentCount ?? post._count?.comments ?? 0,
     repostCount: (post: any) => post.repostCount ?? post._count?.reposts ?? 0,
     hasLiked: (post: any) => Boolean(post.hasLiked),
+    reactionSummary: (post: { id: string }, _args: unknown, context: GraphQLContext) =>
+      loadPostReactionSummary(post.id, context),
     isCommentDisabled: (post: any) => Boolean(post.isCommentDisabled),
     commentPage: (post: { id: string }, args: CommentPageArgs, context: GraphQLContext) =>
       getCommentPage(post.id, args, context),

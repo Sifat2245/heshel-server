@@ -71,10 +71,20 @@ model Like {
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   postId    String
   post      Post     @relation(fields: [postId], references: [id], onDelete: Cascade)
+  reaction  PostReaction @default(LIKE)
   createdAt DateTime @default(now())
 
   @@unique([userId, postId])
   @@index([postId])
+}
+
+enum PostReaction {
+  LIKE
+  LOVE
+  HAHA
+  WOW
+  SAD
+  ANGRY
 }
 
 model Comment {
@@ -89,6 +99,7 @@ model Comment {
   likes            CommentLike[]
   notifications    Notification[]
   content          String         @db.Text
+  imageUrl         String?        @db.Text
   mentionedUserIds String[]       @default([])
   createdAt        DateTime       @default(now())
   updatedAt DateTime      @updatedAt

@@ -12,6 +12,19 @@ export const postTypeDefs = /* GraphQL */ `
     ONLY_ME
   }
 
+  enum PostReaction { LIKE LOVE HAHA WOW SAD ANGRY }
+
+  type PostReactionCount {
+    type: PostReaction!
+    count: Int!
+  }
+
+  type PostReactionSummary {
+    myReaction: PostReaction
+    total: Int!
+    counts: [PostReactionCount!]!
+  }
+
   type PageInfo {
     hasNextPage: Boolean!
     hasPreviousPage: Boolean!
@@ -46,6 +59,7 @@ export const postTypeDefs = /* GraphQL */ `
     userId: String
     user: PostAuthor
     content: String!
+    imageUrl: String
     mentionedUserIds: [String!]
     mentionedUsers: [PostAuthor!]
     likeCount: Int
@@ -61,6 +75,7 @@ export const postTypeDefs = /* GraphQL */ `
     user: PostAuthor
     parentId: ID
     content: String!
+    imageUrl: String
     mentionedUserIds: [String!]
     mentionedUsers: [PostAuthor!]
     likeCount: Int
@@ -144,6 +159,7 @@ export const postTypeDefs = /* GraphQL */ `
     commentCount: Int
     repostCount: Int
     hasLiked: Boolean
+    reactionSummary: PostReactionSummary
     isCommentDisabled: Boolean
     commentPage(first: Int, after: ID, focusCommentId: ID): PostCommentPage
     comments: [PostComment!]
@@ -262,9 +278,10 @@ export const postTypeDefs = /* GraphQL */ `
     updatePost(id: ID!, input: UpdatePostInput!): Post!
     repostPost(originalPostId: ID!, caption: String, audience: PostAudience): Post!
     toggleLike(postId: ID!): LikeResult!
+    setPostReaction(postId: ID!, reaction: PostReaction): PostReactionSummary!
     toggleCommentLike(commentId: ID!): LikeResult!
     toggleCommentsDisabled(postId: ID!): Post!
-    createComment(postId: ID!, content: String!, parentId: ID, mentionedUserIds: [ID!]): PostComment!
+    createComment(postId: ID!, content: String!, parentId: ID, mentionedUserIds: [ID!], imageUrl: String): PostComment!
     updateComment(id: ID!, content: String!, mentionedUserIds: [ID!]): PostComment!
     deleteComment(id: ID!): Boolean!
     votePoll(pollId: ID!, optionId: ID!): Poll!

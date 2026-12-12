@@ -2,15 +2,19 @@ import type { Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma.js';
 import { NotificationService } from '../notifications/notification.service.js';
 import { visiblePosts } from '../posts/post-visibility.js';
-import { groupAdminWhere, groupStaffWhere, lockGroupRow } from './group-visibility.js';
+import { canRestrictMember } from './group-ban.service.js';
+import { groupAdminWhere, groupStaffWhere, groupViewerNotBanned, lockGroupRow } from './group-visibility.js';
 
 export type GroupReportAction = 'RESOLVE' | 'DISMISS' | 'REMOVE_POST';
 
 function reportAccess(userId: string, archived = false): Prisma.GroupWhereInput {
-  return { OR: [
-    { status: { in: ['ACTIVE', 'PAUSED'] }, ...groupStaffWhere(userId) },
-    ...(archived ? [{ status: 'ARCHIVED' as const, ...groupAdminWhere(userId) }] : []),
-  ] };
+  return {
+    ...groupViewerNotBanned(userId),
+    OR: [
+      { status: { in: ['ACTIVE', 'PAUSED'] }, ...groupStaffWhere(userId) },
+      ...(archived ? [{ status: 'ARCHIVED' as const, ...groupAdminWhere(userId) }] : []),
+    ],
+  };
 }
 
 export async function submitGroupPostReport(reporterId: string, postId: string, reason: string) {
@@ -47,30 +51,83 @@ export async function submitGroupPostReport(reporterId: string, postId: string, 
 
 export async function listGroupPostReports(userId: string, groupId: string, after?: string) {
   const access = reportAccess(userId, true);
-  const group = await prisma.group.findFirst({ where: { id: groupId, ...access }, select: { status: true } });
+  const group = await prisma.group.findFirst({
+    where: { id: groupId, ...access },
+    select: {
+      status: true, ownerId: true, createdById: true,
+      members: { where: { userId, isApproved: true }, select: { role: true } },
+    },
+  });
   if (!group) throw new Error('Only group admins and moderators can review these reports.');
+  const ownerId = group.ownerId ?? group.createdById;
+  const actorRole = ownerId === userId ? 'OWNER' : group.members[0]?.role ?? 'MEMBER';
   const limit = 20;
+  const pending = { groupId, status: 'PENDING' } as const;
+
+  // Page by the first pending report on each post. Reports with a deleted
+  // target retain their own rows because they no longer share a post ID.
+  const [grouped, unavailable] = await Promise.all([
+    prisma.groupPostReport.groupBy({
+      by: ['postId'],
+      where: { ...pending, postId: { not: null }, group: access },
+      _min: { id: true },
+      ...(after ? { having: { id: { _min: { gt: after } } } } : {}),
+      orderBy: { _min: { id: 'asc' } },
+      take: limit + 1,
+    }),
+    prisma.groupPostReport.findMany({
+      where: { ...pending, postId: null, group: access, ...(after ? { id: { gt: after } } : {}) },
+      orderBy: { id: 'asc' },
+      take: limit + 1,
+      select: { id: true },
+    }),
+  ]);
+  const ids = [...grouped.flatMap(({ _min }) => _min.id ?? []), ...unavailable.map(({ id }) => id)].sort();
+  const page = ids.slice(0, limit);
   const rows = await prisma.groupPostReport.findMany({
-    where: { groupId, group: access, status: 'PENDING', ...(after ? { id: { gt: after } } : {}) },
+    where: { ...pending, group: access, id: { in: page } },
     orderBy: { id: 'asc' },
-    take: limit + 1,
     select: {
       id: true, reason: true, createdAt: true,
       post: { select: {
-        id: true, title: true, caption: true, deletedAt: true, status: true,
+        id: true, authorId: true, title: true, caption: true, deletedAt: true, status: true,
         poll: { select: { question: true } },
         author: { select: { name: true } },
+        groupReports: { where: pending, orderBy: { id: 'asc' }, select: { reason: true } },
       } },
     },
   });
-  const nodes = rows.slice(0, limit).map(({ post, ...report }) => ({
-    ...report,
-    createdAt: report.createdAt.toISOString(),
-    post: post?.status === 'PUBLISHED' && !post.deletedAt
-      ? { id: post.id, authorName: post.author.name, title: post.title ?? post.poll?.question, caption: post.caption }
-      : null,
-  }));
-  return { nodes, endCursor: rows.length > limit ? nodes.at(-1)?.id : null };
+  const authorIds = group.status === 'ARCHIVED' ? [] : rows.flatMap(({ post }) =>
+    post && post.authorId !== ownerId && post.authorId !== userId ? [post.authorId] : [],
+  );
+  const memberships = authorIds.length ? await prisma.groupMember.findMany({
+    where: { groupId, userId: { in: authorIds }, isApproved: true },
+    select: { id: true, userId: true, role: true },
+  }) : [];
+  const membersById = new Map(memberships.map((member) => [member.userId, member]));
+  const nodes = rows.map(({ post, ...report }) => {
+    const member = post && membersById.get(post.authorId);
+    const reasons = new Map<string, number>();
+    for (const { reason } of post?.groupReports ?? [report]) {
+      reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
+    }
+
+    return {
+      ...report,
+      createdAt: report.createdAt.toISOString(),
+      reportCount: post?.groupReports.length ?? 1,
+      reasons: Array.from(reasons, ([text, count]) => ({ text, count })),
+      author: post ? {
+        id: post.authorId,
+        name: post.author.name,
+        memberId: member && canRestrictMember(actorRole, member.role) ? member.id : null,
+      } : null,
+      post: post?.status === 'PUBLISHED' && !post.deletedAt
+        ? { id: post.id, authorName: post.author.name, title: post.title ?? post.poll?.question, caption: post.caption }
+        : null,
+    };
+  });
+  return { nodes, endCursor: ids.length > limit ? page.at(-1) : null };
 }
 
 export async function resolveGroupPostReport(userId: string, groupId: string, reportId: string, action: GroupReportAction) {
@@ -90,7 +147,7 @@ export async function resolveGroupPostReport(userId: string, groupId: string, re
       });
     }
     const reports = await tx.groupPostReport.updateManyAndReturn({
-      where: { groupId, status: 'PENDING', ...(removePost ? { postId: report.postId } : { id: report.id }) },
+      where: { groupId, status: 'PENDING', ...(report.postId ? { postId: report.postId } : { id: report.id }) },
       data: { status: action === 'DISMISS' ? 'DISMISSED' : 'RESOLVED', reviewedById: userId, reviewedAt: now },
       select: { id: true, reporterId: true },
     });

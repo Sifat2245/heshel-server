@@ -63,13 +63,14 @@ const toggleLike = CatchAsync(async (req: Request, res: Response) => {
 
 const createComment = CatchAsync(async (req: Request, res: Response) => {
   const postId = req.params.id as string;
-  const { content, parentId, mentionedUserIds } = req.body;
+  const { content, parentId, mentionedUserIds, imageUrl } = req.body;
   const result = await PostService.createComment(
     req.user!.id,
     postId,
     content,
     parentId,
-    Array.isArray(mentionedUserIds) ? mentionedUserIds : []
+    Array.isArray(mentionedUserIds) ? mentionedUserIds : [],
+    imageUrl
   );
   sendResponse(res, {
     statusCode: 201,

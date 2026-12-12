@@ -8,6 +8,8 @@ import { FriendsService } from '../friends/friends.service.js';
 import { NotificationService } from '../notifications/notification.service.js';
 import { lockGroupRow } from '../groups/group-visibility.js';
 import { assertNotGroupBanned } from '../groups/group-ban.service.js';
+import { setPostReaction } from './post-reactions.service.js';
+import { env } from '../../config/env.js';
 
 const db = prisma as any;
 
@@ -660,36 +662,8 @@ const repostPost = async (
 };
 
 const toggleLike = async (userId: string, postId: string) => {
-  const post = await prisma.post.findFirst({
-    where: { id: postId, ...visiblePosts(userId) },
-    select: { id: true },
-  });
-  if (!post) throw new Error('Post not found.');
-
-  const existingLike = await prisma.like.findUnique({
-    where: {
-      userId_postId: { userId, postId },
-    },
-  });
-
-  let liked = false;
-  if (existingLike) {
-    await prisma.like.delete({ where: { id: existingLike.id } });
-    liked = false;
-  } else {
-    await prisma.like.create({ data: { userId, postId } });
-    liked = true;
-  }
-
-  const likeCount = await prisma.like.count({ where: { postId } });
-
-  if (liked) {
-    await NotificationService.notifyPostLike(userId, postId).catch(() => {});
-  } else {
-    await NotificationService.handlePostUnlike(userId, postId).catch(() => {});
-  }
-
-  return { liked, likeCount };
+  const { myReaction, total } = await setPostReaction(userId, postId, 'toggle');
+  return { liked: Boolean(myReaction), likeCount: total };
 };
 
 const toggleCommentLike = async (userId: string, commentId: string) => {
@@ -734,14 +708,35 @@ const toggleCommentLike = async (userId: string, commentId: string) => {
   return { liked, likeCount };
 };
 
+function commentImageUrl(value?: string | null) {
+  if (value == null) return null;
+  if (typeof value === 'string') {
+    if (env.NODE_ENV !== 'production' && value.length < 2_800_000 &&
+      /^data:image\/(?:jpeg|png|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(value)) {
+      return value;
+    }
+    if (value.length <= 2048 && env.CLOUDINARY_CLOUD_NAME && URL.canParse(value)) {
+      const url = new URL(value);
+      if (url.origin === 'https://res.cloudinary.com' && !url.username && !url.password &&
+        url.pathname.startsWith(`/${env.CLOUDINARY_CLOUD_NAME}/image/upload/`)) {
+        return url.href;
+      }
+    }
+  }
+  throw new Error('Could not use this image. Upload a new image and try again.');
+}
+
 const createComment = async (
   userId: string,
   postId: string,
   content: string,
   parentId?: string,
-  mentionedUserIds: string[] = []
+  mentionedUserIds: string[] = [],
+  image?: string | null,
 ) => {
-  if (!content || !content.trim()) throw new Error('Comment content cannot be empty.');
+  const text = typeof content === 'string' ? content.trim() : '';
+  const imageUrl = commentImageUrl(image);
+  if (!text && !imageUrl) throw new Error('Write a comment or attach an image.');
 
   const post = await prisma.post.findFirst({
     where: { id: postId, ...visiblePosts(userId) },
@@ -762,7 +757,7 @@ const createComment = async (
   }
 
   const resolvedMentionIds = await NotificationService.resolveMentionedUserIdsFromContent(
-    content.trim(),
+    text,
     mentionedUserIds,
     userId
   );
@@ -772,9 +767,10 @@ const createComment = async (
       userId,
       postId,
       parentId: parentId || null,
-      content: content.trim(),
+      content: text,
+      ...(imageUrl ? { imageUrl } : {}),
       mentionedUserIds: resolvedMentionIds,
-    } as any,
+    },
     include: {
       user: {
         select: { id: true, name: true, image: true, role: true },

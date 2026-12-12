@@ -58,9 +58,10 @@ const buildAggregatedLikeMessage = (
   target: 'post' | 'comment',
   actorCount: number
 ) => {
-  if (actorCount <= 1) return `liked your ${target}.`;
-  if (actorCount === 2) return `and 1 other liked your ${target}.`;
-  return `and ${actorCount - 1} others liked your ${target}.`;
+  const action = target === 'post' ? 'reacted to' : 'liked';
+  if (actorCount <= 1) return `${action} your ${target}.`;
+  if (actorCount === 2) return `and 1 other ${action} your ${target}.`;
+  return `and ${actorCount - 1} others ${action} your ${target}.`;
 };
 
 export const serializeNotification = (item: any) => {
@@ -537,10 +538,29 @@ const notifyGroupJoinApproved = async (
 type ReviewGroup = { id: string; name: string; slug: string };
 type ReviewPost = { id: string; authorId: string };
 
+const groupPostReportKey = (reportId: string) => `GROUP_POST_REPORT:${reportId}`;
+
+const dismissGroupPostReportAlerts = async (groupId: string, reportIds: string[]) => {
+  const now = new Date();
+  const alerts = await prisma.notification.updateManyAndReturn({
+    where: {
+      groupId, type: 'GROUP_POST_REPORT', dismissedAt: null,
+      aggregateKey: { in: reportIds.map(groupPostReportKey) },
+    },
+    data: { dismissedAt: now, readAt: now },
+    select: { id: true, recipientId: true },
+  });
+  for (const alert of alerts) emitToUser(alert.recipientId, 'notification:dismissed', {
+    id: alert.id, groupId, type: 'GROUP_POST_REPORT',
+  });
+};
+
 const notifyGroupPostReport = async (
   group: ReviewGroup & { ownerId: string | null; createdById: string | null },
   reportId: string,
 ) => {
+  const pending = { id: reportId, groupId: group.id, status: 'PENDING' } as const;
+  if (!await prisma.groupPostReport.findUnique({ where: pending, select: { id: true } })) return;
   const staff = await prisma.groupMember.findMany({
     where: { groupId: group.id, isApproved: true, role: { in: ['ADMIN', 'MODERATOR'] } },
     select: { userId: true },
@@ -551,13 +571,16 @@ const notifyGroupPostReport = async (
   await Promise.all(Array.from(recipients, (recipientId) => createAndEmit({
     recipientId,
     type: 'GROUP_POST_REPORT',
-    aggregateKey: `GROUP_POST_REPORT:${reportId}`,
+    aggregateKey: groupPostReportKey(reportId),
     message: `A post in ${group.name} was reported.`,
     link: `/group/${group.slug}/manage/reported`,
     iconType: 'INVITE',
     groupId: group.id,
     metadata: { groupSlug: group.slug },
   })));
+  if (!await prisma.groupPostReport.findUnique({ where: pending, select: { id: true } })) {
+    await dismissGroupPostReportAlerts(group.id, [reportId]);
+  }
 };
 
 const notifyGroupPostReportOutcome = async (
@@ -565,17 +588,21 @@ const notifyGroupPostReportOutcome = async (
   reports: { id: string; reporterId: string }[],
   action: 'RESOLVE' | 'DISMISS' | 'REMOVE_POST',
 ) => {
+  if (!reports.length) return;
   const message = action === 'REMOVE_POST' ? 'Group staff reviewed your report and removed the post.'
     : action === 'DISMISS' ? 'Group staff reviewed your report and dismissed it.'
     : 'Group staff resolved your post report.';
-  await Promise.all(reports.map(({ id, reporterId }) => createAndEmit({
-    recipientId: reporterId,
-    type: 'GROUP_POST_REPORT_RESOLVED',
-    aggregateKey: `GROUP_POST_REPORT_RESOLVED:${id}`,
-    message,
-    iconType: 'INVITE',
-    groupId: group.id,
-  })));
+  await Promise.all([
+    dismissGroupPostReportAlerts(group.id, reports.map(({ id }) => id)),
+    ...reports.map(({ id, reporterId }) => createAndEmit({
+      recipientId: reporterId,
+      type: 'GROUP_POST_REPORT_RESOLVED',
+      aggregateKey: `GROUP_POST_REPORT_RESOLVED:${id}`,
+      message,
+      iconType: 'INVITE',
+      groupId: group.id,
+    })),
+  ]);
 };
 
 const postReviewKey = (postId: string, revisionId?: string) =>

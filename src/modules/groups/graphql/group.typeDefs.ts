@@ -220,7 +220,17 @@ export const groupTypeDefs = /* GraphQL */ `
   }
   type PendingGroupPostsPage { nodes: [PendingGroupPost!]!, endCursor: ID }
   type GroupReportPost { id: ID!, title: String, caption: String, authorName: String! }
-  type GroupPostReport { id: ID!, reason: String!, createdAt: String!, post: GroupReportPost }
+  type GroupReportReason { text: String!, count: Int! }
+  type GroupReportAuthor { id: ID!, name: String!, memberId: ID }
+  type GroupPostReport {
+    id: ID!
+    reason: String!
+    createdAt: String!
+    reportCount: Int!
+    reasons: [GroupReportReason!]!
+    author: GroupReportAuthor
+    post: GroupReportPost
+  }
   type GroupPostReportsPage { nodes: [GroupPostReport!]!, endCursor: ID }
   enum GroupReportAction { RESOLVE DISMISS REMOVE_POST }
   enum GroupPostReviewDecision { APPROVE REJECT }
