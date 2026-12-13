@@ -1,0 +1,59 @@
+model RecipeBookmark {
+  userId    String
+  recipeId  String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  recipe    Post     @relation(fields: [recipeId], references: [id], onDelete: Cascade)
+  entries   CookbookEntry[]
+
+  @@id([userId, recipeId])
+  @@index([recipeId])
+  @@index([userId, createdAt, recipeId])
+}
+
+model Cookbook {
+  id        String @id @default(cuid())
+  userId    String
+  name      String
+  nameKey   String
+  user      User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  entries   CookbookEntry[]
+
+  @@unique([id, userId])
+  @@unique([userId, nameKey])
+}
+
+model CookbookEntry {
+  cookbookId String
+  userId     String
+  recipeId   String
+  cookbook   Cookbook       @relation(fields: [cookbookId, userId], references: [id, userId], onDelete: Cascade)
+  bookmark   RecipeBookmark @relation(fields: [userId, recipeId], references: [userId, recipeId], onDelete: Cascade)
+
+  @@id([cookbookId, userId, recipeId])
+  @@index([userId, recipeId])
+}
+
+model RecipeReview {
+  id        String   @id @default(cuid())
+  userId    String
+  recipeId  String
+  rating    Int
+  text      String   @db.Text
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  author    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  recipe    Post     @relation(fields: [recipeId], references: [id], onDelete: Cascade)
+  photo     RecipeReviewPhoto?
+
+  @@unique([userId, recipeId])
+  @@index([recipeId, id])
+}
+
+model RecipeReviewPhoto {
+  reviewId String @id
+  mimeType String
+  bytes    Bytes
+  review   RecipeReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+}

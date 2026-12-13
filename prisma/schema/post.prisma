@@ -32,6 +32,8 @@ model Post {
   likes           Like[]
   comments        Comment[]
   poll            Poll?
+  recipeBookmarks RecipeBookmark[]
+  recipeReviews   RecipeReview[]
   hiddenBy        UserHiddenPost[]
   notifications   Notification[]
   groupReports    GroupPostReport[]
