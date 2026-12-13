@@ -54,6 +54,14 @@ export const groupTypeDefs = /* GraphQL */ `
   enum GroupLeadershipRole { ADMIN MODERATOR OWNER }
   enum GroupLeadershipResponse { ACCEPT DECLINE }
   type GroupLeadershipInvitation { id: ID!, role: GroupLeadershipRole!, status: String! }
+  type PendingGroupLeadershipInvitation {
+    id: ID!
+    role: GroupLeadershipRole!
+    createdAt: String!
+    invitee: GroupMemberUser!
+    inviter: GroupMemberUser!
+  }
+  type GroupLeadershipInvitationsPage { nodes: [PendingGroupLeadershipInvitation!]!, endCursor: ID }
 
   type Group {
     id: ID!
@@ -176,13 +184,21 @@ export const groupTypeDefs = /* GraphQL */ `
     groupSlug: String
   }
 
+  type GroupDirectoryPage { nodes: [Group!]!, endCursor: ID }
+  type GroupJoinRequestsPage { nodes: [GroupJoinRequestItem!]!, endCursor: ID, totalCount: Int }
+  type GroupPendingInvitationsPage { nodes: [GroupPendingInvitationItem!]!, endCursor: ID, totalCount: Int }
+
   type Query {
     groups(search: String, myGroups: Boolean): [Group!]!
+    groupDirectoryPage(search: String, category: String, after: ID): GroupDirectoryPage!
+    groupJoinRequestsPage(groupId: ID!, search: String, after: ID): GroupJoinRequestsPage!
+    groupPendingInvitationsPage(groupId: ID!, search: String, after: ID): GroupPendingInvitationsPage!
     group(slug: String!, memberLimit: Int): Group
     groupMembers(groupId: ID!, first: Int, after: ID, search: String, role: GroupMemberRoleFilter): GroupMembersPage!
     groupBans(groupId: ID!, after: ID, search: String): GroupBansPage!
     groupJoinRequests(groupId: ID!): [GroupJoinRequestItem!]!
     groupPendingInvitations(groupId: ID!): [GroupPendingInvitationItem!]!
+    groupLeadershipInvitations(groupId: ID!, after: ID): GroupLeadershipInvitationsPage!
     groupInvitePreview(slug: String!, token: String!): GroupInvitePreview!
     groupInviteLink(groupId: ID!): GroupInviteLinkItem
   }
@@ -290,6 +306,7 @@ export const groupTypeDefs = /* GraphQL */ `
     transferGroupOwnership(groupId: ID!, newOwnerUserId: ID!): Group!
     updateGroupRules(groupId: ID!, version: Int!, rules: [GroupRuleInput!]!): GroupRuleSet!
     inviteGroupLeadership(groupId: ID!, userId: ID!, role: GroupLeadershipRole!): GroupLeadershipInvitation!
+    cancelGroupLeadershipInvitation(groupId: ID!, invitationId: ID!): Boolean!
     respondGroupLeadershipInvitation(invitationId: ID!, action: GroupLeadershipResponse!): String!
     updateGroupLifecycle(groupId: ID!, action: String!): Group!
     reviewGroupPost(groupId: ID!, postId: ID!, decision: GroupPostReviewDecision!, reviewToken: String): Boolean!

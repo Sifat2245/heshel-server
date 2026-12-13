@@ -7,3 +7,11 @@ export const pendingGroupPost: Prisma.PostWhereInput = {
     { status: 'PUBLISHED', groupPostRevision: { isNot: null } },
   ],
 };
+
+export function reviewableGroupPosts(groupId: string): Prisma.PostWhereInput {
+  return {
+    groupId,
+    ...pendingGroupPost,
+    author: { groupMembers: { some: { groupId, isApproved: true } } },
+  };
+}

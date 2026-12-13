@@ -1,7 +1,7 @@
 import type { GraphQLContext } from '../../../graphql/graphql.types.js';
 import type { GroupLeadershipRole } from '../../../generated/prisma/client.js';
 import { getGroupRules, updateGroupRules, type GroupRulesAcceptance } from '../group-rules.service.js';
-import { inviteGroupLeadership, respondGroupLeadershipInvitation } from '../group-leadership.service.js';
+import { cancelLeadershipInvitation, inviteGroupLeadership, listPendingLeadershipInvitations, respondGroupLeadershipInvitation } from '../group-leadership.service.js';
 import { listGroupBans, unbanGroupMember } from '../group-ban.service.js';
 import { setGroupPostFeatured } from '../group-featured.service.js';
 import { listGroupPostReports, resolveGroupPostReport, submitGroupPostReport, type GroupReportAction } from '../group-report.service.js';
@@ -42,6 +42,27 @@ export const groupResolvers = {
         ...g,
         createdAt: g.createdAt instanceof Date ? g.createdAt.toISOString() : String(g.createdAt || ''),
       }));
+    },
+
+    groupDirectoryPage: async (
+      _parent: unknown, args: { search?: string; category?: string; after?: string }, context: GraphQLContext,
+    ) => {
+      const page = await GroupService.getGroupDirectoryPage(context.currentUser?.id, args);
+      return { ...page, nodes: page.nodes.map((group) => ({ ...group, createdAt: group.createdAt.toISOString() })) };
+    },
+
+    groupJoinRequestsPage: (
+      _parent: unknown, args: { groupId: string; search?: string; after?: string }, context: GraphQLContext,
+    ) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return GroupService.getGroupJoinRequestsPage(context.currentUser.id, context.currentUser.role, args.groupId, args);
+    },
+
+    groupPendingInvitationsPage: (
+      _parent: unknown, args: { groupId: string; search?: string; after?: string }, context: GraphQLContext,
+    ) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return GroupService.getGroupPendingInvitationsPage(context.currentUser.id, context.currentUser.role, args.groupId, args);
     },
 
     group: async (
@@ -86,6 +107,11 @@ export const groupResolvers = {
         context.currentUser.role,
         args.groupId
       );
+    },
+
+    groupLeadershipInvitations: (_parent: unknown, args: { groupId: string; after?: string }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return listPendingLeadershipInvitations(context.currentUser.id, args.groupId, args.after);
     },
 
     groupInvitePreview: async (
@@ -147,6 +173,10 @@ export const groupResolvers = {
     inviteGroupLeadership: (_parent: unknown, args: { groupId: string; userId: string; role: GroupLeadershipRole }, context: GraphQLContext) => {
       if (!context.currentUser) throw new Error('Authentication required.');
       return inviteGroupLeadership(context.currentUser.id, args.groupId, args.userId, args.role);
+    },
+    cancelGroupLeadershipInvitation: (_parent: unknown, args: { groupId: string; invitationId: string }, context: GraphQLContext) => {
+      if (!context.currentUser) throw new Error('Authentication required.');
+      return cancelLeadershipInvitation(context.currentUser.id, args.groupId, args.invitationId);
     },
     respondGroupLeadershipInvitation: (_parent: unknown, args: { invitationId: string; action: 'ACCEPT' | 'DECLINE' }, context: GraphQLContext) => {
       if (!context.currentUser) throw new Error('Authentication required.');

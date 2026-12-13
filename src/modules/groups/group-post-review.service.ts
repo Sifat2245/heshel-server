@@ -4,7 +4,7 @@ import { NotificationService } from '../notifications/notification.service.js';
 import { applyPostEdit, type PostEditContent } from '../posts/post.service.js';
 import { visiblePosts } from '../posts/post-visibility.js';
 import { groupStaffWhere, groupViewerNotBanned, lockGroupRow } from './group-visibility.js';
-import { pendingGroupPost } from './group-post-review-policy.js';
+import { pendingGroupPost, reviewableGroupPosts } from './group-post-review-policy.js';
 
 function recipeLines(value: unknown) {
   if (!Array.isArray(value)) return typeof value === 'string' ? [value] : [];
@@ -20,7 +20,7 @@ export async function listPendingGroupPosts(userId: string, groupId: string, aft
   const group = await prisma.group.findFirst({ where: { id: groupId, ...groupAccess }, select: { id: true } });
   if (!group) throw new Error(own ? 'An active group membership is required to view pending posts.' : 'Pending posts are available to group admins and moderators.');
 
-  const where = { groupId, ...pendingGroupPost, group: groupAccess, ...(own ? { authorId: userId } : {}) };
+  const where = { ...reviewableGroupPosts(groupId), group: groupAccess, ...(own ? { authorId: userId } : {}) };
   const [afterTime, afterId] = after?.split('|') ?? [];
   const afterDate = afterTime ? new Date(afterTime) : null;
   if (after && (!afterId || !afterDate || !Number.isFinite(afterDate.getTime()))) throw new Error('Invalid pending posts cursor.');
@@ -114,6 +114,31 @@ export async function withdrawPendingGroupPost(userId: string, groupId: string, 
 
   await NotificationService.dismissGroupPostReview(postId, groupId, revisionId).catch(console.error);
   return true;
+}
+
+// The membership mutation holds the group lock, shared with post submission and review.
+export async function closeDepartingMemberSubmissions(tx: Prisma.TransactionClient, groupId: string, authorId: string) {
+  const posts = await tx.post.findMany({
+    where: { ...pendingGroupPost, groupId, authorId },
+    select: { id: true, status: true, groupPostRevision: { select: { id: true } } },
+  });
+  const pendingIds = posts.filter((post) => post.status === 'PENDING_APPROVAL').map((post) => post.id);
+  const revisionIds = posts.flatMap((post) => post.groupPostRevision ? [post.groupPostRevision.id] : []);
+  if (pendingIds.length) {
+    await tx.post.updateMany({
+      where: { id: { in: pendingIds }, status: 'PENDING_APPROVAL' },
+      data: { status: 'REJECTED' },
+    });
+  }
+  if (revisionIds.length) {
+    await tx.groupPostRevision.deleteMany({ where: { id: { in: revisionIds } } });
+  }
+  return posts;
+}
+
+export async function dismissDepartingMemberReviews(groupId: string, posts: Awaited<ReturnType<typeof closeDepartingMemberSubmissions>>) {
+  await Promise.all(posts.map((post) =>
+    NotificationService.dismissGroupPostReview(post.id, groupId, post.groupPostRevision?.id).catch(console.error)));
 }
 
 export async function reviewGroupPost(userId: string, groupId: string, postId: string, decision: 'APPROVE' | 'REJECT', reviewToken?: string | null) {

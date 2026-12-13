@@ -1,7 +1,8 @@
 import type { GroupLeadershipRole, GroupRole, Prisma } from '../../generated/prisma/client.js';
 import prisma from '../../lib/prisma.js';
 import { NotificationService } from '../notifications/notification.service.js';
-import { lockGroupRow } from './group-visibility.js';
+import { GROUP_PAGE_SIZE, groupPage, groupPagePosition } from './group-pagination.js';
+import { groupAdminWhere, lockGroupRow } from './group-visibility.js';
 
 type LeadershipGroup = { id: string; ownerId: string | null; createdById: string | null; status: string };
 
@@ -53,6 +54,10 @@ export async function inviteGroupLeadership(inviterId: string, groupId: string, 
     ...replaced.map(({ id }) => NotificationService.resolveGroupLeadershipNotification(id, 'CANCELLED').catch(console.error)),
     NotificationService.notifyGroupLeadershipInvitation(invitation, userId, group).catch(console.error),
   ]);
+  const current = await prisma.groupLeadershipInvitation.findUnique({ where: { id: invitation.id }, select: { status: true } });
+  if (current?.status !== 'PENDING') {
+    await NotificationService.resolveGroupLeadershipNotification(invitation.id, current?.status ?? 'CANCELLED').catch(console.error);
+  }
   return invitation;
 }
 
@@ -97,4 +102,52 @@ export async function respondGroupLeadershipInvitation(userId: string, invitatio
   });
   await NotificationService.resolveGroupLeadershipNotification(invitationId, status).catch(console.error);
   return status;
+}
+
+async function sentInvitationScope(tx: Prisma.TransactionClient, userId: string, groupId: string) {
+  const group = await tx.group.findFirst({
+    where: { id: groupId, status: { not: 'DELETED' }, ...groupAdminWhere(userId) },
+    select: { ownerId: true, createdById: true },
+  });
+  if (!group) throw new Error('Only group admins can manage leadership invitations.');
+  return {
+    groupId,
+    status: 'PENDING' as const,
+    ...(userId === (group.ownerId ?? group.createdById) ? {} : { inviterId: userId }),
+  };
+}
+
+export async function listPendingLeadershipInvitations(userId: string, groupId: string, after?: string | null) {
+  const scope = await sentInvitationScope(prisma, userId, groupId);
+  const rows = await prisma.groupLeadershipInvitation.findMany({
+    where: { ...scope, ...groupPagePosition(after) },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    take: GROUP_PAGE_SIZE + 1,
+    select: {
+      id: true, role: true, createdAt: true,
+      inviter: { select: { id: true, name: true, image: true } },
+      member: { select: { user: { select: { id: true, name: true, image: true } } } },
+    },
+  });
+  const page = groupPage(rows);
+  return {
+    ...page,
+    nodes: page.nodes.map(({ member, createdAt, ...invite }) => ({
+      ...invite, invitee: member.user, createdAt: createdAt.toISOString(),
+    })),
+  };
+}
+
+export async function cancelLeadershipInvitation(userId: string, groupId: string, invitationId: string) {
+  const cancelled = await prisma.$transaction(async (tx) => {
+    await lockGroupRow(tx, groupId);
+    const scope = await sentInvitationScope(tx, userId, groupId);
+    const delta = await tx.groupLeadershipInvitation.updateMany({
+      where: { ...scope, id: invitationId },
+      data: { status: 'CANCELLED', respondedAt: new Date() },
+    });
+    return Boolean(delta.count);
+  });
+  if (cancelled) await NotificationService.resolveGroupLeadershipNotification(invitationId, 'CANCELLED').catch(console.error);
+  return cancelled;
 }

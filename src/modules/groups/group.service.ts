@@ -8,9 +8,13 @@ import { getGroupRules, validateGroupRulesAcceptance, type GroupRulesAcceptance 
 import { inviteGroupLeadership } from './group-leadership.service.js';
 import { assertNotGroupBanned, canRestrictMember, isGroupBanned } from './group-ban.service.js';
 import { withdrawFromGroupChallenges } from './group-challenge.service.js';
-import { pendingGroupPost } from './group-post-review-policy.js';
+import { reviewableGroupPosts } from './group-post-review-policy.js';
+import { closeDepartingMemberSubmissions, dismissDepartingMemberReviews } from './group-post-review.service.js';
+
+import { GROUP_PAGE_SIZE, groupPage, groupPagePosition } from './group-pagination.js';
 
 const db = prisma as any;
+type GroupQueuePageArgs = { after?: string | null; search?: string | null };
 
 interface CreateGroupInput {
   name: string;
@@ -181,7 +185,10 @@ const createGroup = async (userId: string, data: CreateGroupInput) => {
   return createdGroup;
 };
 
-const getGroups = async (search?: string, myGroups?: boolean, currentUserId?: string) => {
+const findGroups = async (
+  search?: string, myGroups?: boolean, currentUserId?: string,
+  page?: { after?: string | null; category?: string | null },
+) => {
   if (myGroups && !currentUserId) return [];
 
   const activeOrPaused: Prisma.GroupWhereInput = { status: { in: ['ACTIVE', 'PAUSED'] } };
@@ -201,20 +208,21 @@ const getGroups = async (search?: string, myGroups?: boolean, currentUserId?: st
     andConditions.push(discoverableGroups(currentUserId));
   }
 
-  if (search) {
-    andConditions.push({
+  for (const term of [search, page?.category]) {
+    const text = term?.trim();
+    if (text) andConditions.push({
       OR: [
-        { name: { contains: search, mode: 'insensitive' } },
-        { description: { contains: search, mode: 'insensitive' } },
+        { name: { contains: text, mode: 'insensitive' } },
+        { description: { contains: text, mode: 'insensitive' } },
       ],
     });
   }
-
-  const where = { AND: andConditions };
+  if (page?.after) andConditions.push(groupPagePosition(page.after));
 
   const groups = await prisma.group.findMany({
-    where,
+    where: { AND: andConditions },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    take: page ? GROUP_PAGE_SIZE + 1 : undefined,
     include: {
       _count: {
         select: {
@@ -246,6 +254,12 @@ const getGroups = async (search?: string, myGroups?: boolean, currentUserId?: st
     members: undefined,
   }));
 };
+
+const getGroups = (search?: string, myGroups?: boolean, currentUserId?: string) =>
+  findGroups(search, myGroups, currentUserId);
+
+const getGroupDirectoryPage = async (currentUserId: string | undefined, args: GroupQueuePageArgs & { category?: string | null }) =>
+  groupPage(await findGroups(args.search ?? undefined, false, currentUserId, args));
 
 const getGroupBySlug = async (
   slug: string,
@@ -326,7 +340,7 @@ const getGroupBySlug = async (
 
   const canSeeStaffCounts = isGroupStaff && !isBannedFromGroup;
   const canSeeOwnPendingPosts = Boolean(currentUserId && !isBannedFromGroup && (isOwner || myMembership?.isApproved));
-  const pendingPostsWhere = { groupId: group.id, ...pendingGroupPost };
+  const pendingPostsWhere = reviewableGroupPosts(group.id);
   const [pendingRequestsCount, pendingPostsCount, bannedMembersCount, pendingGroupReportsCount, myPendingPostsCount] =
     await Promise.all([
       canSeeStaffCounts ? prisma.groupMember.count({
@@ -509,15 +523,18 @@ const leaveGroup = async (userId: string, groupIdOrSlug: string) => {
   });
   ensureMembershipOpen(group);
 
-  await prisma.$transaction(async (tx) => {
+  const closedPosts = await prisma.$transaction(async (tx) => {
     const current = await lockOpenGroup(tx, group.id);
     if (getEffectiveOwnerId(current) === userId) {
       throw new Error('Transfer ownership before leaving the group.');
     }
+    const removed = await tx.groupMember.deleteMany({ where: { groupId: group.id, userId } });
+    if (!removed.count) return [];
     await withdrawFromGroupChallenges(tx, group.id, userId);
-    await tx.groupMember.deleteMany({ where: { groupId: group.id, userId } });
+    return closeDepartingMemberSubmissions(tx, group.id, userId);
   });
 
+  await dismissDepartingMemberReviews(group.id, closedPosts);
   return { groupId: group.id };
 };
 
@@ -618,7 +635,7 @@ const removeOrBanMember = async (
   memberId: string,
   ban: boolean,
 ) => {
-  const invitations = await prisma.$transaction(async (tx) => {
+  const { invitations, closedPosts } = await prisma.$transaction(async (tx) => {
     const group = await lockOpenGroup(tx, groupId);
 
     const effectiveOwnerId = getEffectiveOwnerId(group);
@@ -649,8 +666,9 @@ const removeOrBanMember = async (
     }
 
     await withdrawFromGroupChallenges(tx, groupId, targetMember.userId, callerUserId);
+    const closedPosts = await closeDepartingMemberSubmissions(tx, groupId, targetMember.userId);
     await tx.groupMember.delete({ where: { id: memberId } });
-    if (!ban) return [];
+    if (!ban) return { invitations: [], closedPosts };
 
     await tx.groupBan.create({
       data: { groupId, userId: targetMember.userId, bannedById: callerUserId, formerRole: targetMember.role },
@@ -660,7 +678,7 @@ const removeOrBanMember = async (
       where: { groupId, createdById: targetMember.userId, revokedAt: null },
       data: { revokedAt: now },
     });
-    return tx.groupInvitation.updateManyAndReturn({
+    const invitations = await tx.groupInvitation.updateManyAndReturn({
       where: {
         groupId,
         status: 'PENDING',
@@ -669,9 +687,13 @@ const removeOrBanMember = async (
       data: { status: 'CANCELLED', respondedAt: now },
       select: { id: true, inviteeId: true },
     });
+    return { invitations, closedPosts };
   });
-  await Promise.all(invitations.map(({ id, inviteeId }) =>
-    NotificationService.resolveGroupInviteNotification(inviteeId, id, 'CANCELLED').catch(console.error)));
+  await Promise.all([
+    dismissDepartingMemberReviews(groupId, closedPosts),
+    ...invitations.map(({ id, inviteeId }) =>
+      NotificationService.resolveGroupInviteNotification(inviteeId, id, 'CANCELLED').catch(console.error)),
+  ]);
   return true;
 };
 
@@ -1180,64 +1202,94 @@ const acceptGroupInviteLink = async (userId: string, inviteToken: string, accept
   };
 };
 
-const getGroupJoinRequests = async (
-  callerUserId: string,
-  callerRole: string,
-  groupId: string
-) => {
+async function getGroupForJoinQueue(callerUserId: string, callerRole: string, groupId: string) {
   const group = await prisma.group.findFirst({
     where: { OR: [{ id: groupId }, { slug: groupId }] },
+    select: { id: true, status: true, ownerId: true, createdById: true },
   });
   if (!group || group.status === 'DELETED') throw new Error('Group not found.');
-
-  const isStaff = (await isUserGroupStaff(group, callerUserId)) || callerRole === 'ADMIN';
-  if (!isStaff) {
-    throw new Error('Only group admins and moderators can view join requests.');
+  if (callerRole !== 'ADMIN' && !await isUserGroupStaff(group, callerUserId)) {
+    throw new Error('Only group admins and moderators can view join requests and pending invitations.');
   }
+  return group;
+}
 
-  const requests = await prisma.groupMember.findMany({
-    where: { groupId: group.id, isApproved: false },
-    orderBy: { createdAt: 'asc' },
-    include: {
-      user: { select: { id: true, name: true, image: true, bio: true } },
-    },
-  });
+async function findGroupJoinRequests(callerUserId: string, callerRole: string, groupId: string, page?: GroupQueuePageArgs) {
+  const group = await getGroupForJoinQueue(callerUserId, callerRole, groupId);
+  const search = page?.search?.trim();
+  const where: Prisma.GroupMemberWhereInput = {
+    groupId: group.id,
+    isApproved: false,
+    ...(search ? { user: { OR: [
+      { name: { contains: search, mode: 'insensitive' } },
+      { profile: { username: { contains: search, mode: 'insensitive' } } },
+    ] } } : {}),
+  };
+  const [rows, totalCount] = await Promise.all([
+    prisma.groupMember.findMany({
+      where: { ...where, ...groupPagePosition(page?.after, 'asc') },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      take: page ? GROUP_PAGE_SIZE + 1 : undefined,
+      include: { user: { select: { id: true, name: true, image: true, bio: true } } },
+    }),
+    page && !page.after ? prisma.groupMember.count({ where }) : null,
+  ]);
+  return { rows, totalCount };
+}
 
-  return requests.map((r) => ({
-    ...r,
-    createdAt: r.createdAt.toISOString(),
-    acceptedRulesAt: r.acceptedRulesAt?.toISOString(),
-  }));
+const serializeJoinRequest = <T extends { createdAt: Date; acceptedRulesAt: Date | null }>(row: T) => ({
+  ...row,
+  createdAt: row.createdAt.toISOString(),
+  acceptedRulesAt: row.acceptedRulesAt?.toISOString(),
+});
+
+const getGroupJoinRequests = async (userId: string, userRole: string, groupId: string) =>
+  (await findGroupJoinRequests(userId, userRole, groupId)).rows.map(serializeJoinRequest);
+
+const getGroupJoinRequestsPage = async (userId: string, userRole: string, groupId: string, args: GroupQueuePageArgs) => {
+  const { rows, totalCount } = await findGroupJoinRequests(userId, userRole, groupId, args);
+  const page = groupPage(rows);
+  return { ...page, nodes: page.nodes.map(serializeJoinRequest), totalCount };
 };
 
-const getGroupPendingInvitations = async (
-  callerUserId: string,
-  callerRole: string,
-  groupId: string
-) => {
-  const group = await prisma.group.findFirst({
-    where: { OR: [{ id: groupId }, { slug: groupId }] },
-  });
-  if (!group || group.status === 'DELETED') throw new Error('Group not found.');
+async function findPendingGroupInvitations(callerUserId: string, callerRole: string, groupId: string, page?: GroupQueuePageArgs) {
+  const group = await getGroupForJoinQueue(callerUserId, callerRole, groupId);
+  const search = page?.search?.trim();
+  const userFilter: Prisma.UserWhereInput = search ? { OR: [
+    { name: { contains: search, mode: 'insensitive' } },
+    { profile: { username: { contains: search, mode: 'insensitive' } } },
+  ] } : {};
+  const where: Prisma.GroupInvitationWhereInput = {
+    groupId: group.id,
+    status: 'PENDING',
+    ...(search ? { OR: [{ invitee: userFilter }, { inviter: userFilter }] } : {}),
+  };
+  const [rows, totalCount] = await Promise.all([
+    prisma.groupInvitation.findMany({
+      where: { AND: [where, groupPagePosition(page?.after)] },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: page ? GROUP_PAGE_SIZE + 1 : undefined,
+      include: {
+        inviter: { select: { id: true, name: true, image: true } },
+        invitee: { select: { id: true, name: true, image: true } },
+      },
+    }),
+    page && !page.after ? prisma.groupInvitation.count({ where }) : null,
+  ]);
+  return { rows, totalCount };
+}
 
-  const isStaff = (await isUserGroupStaff(group, callerUserId)) || callerRole === 'ADMIN';
-  if (!isStaff) {
-    throw new Error('Only group admins and moderators can view pending invitations.');
-  }
+const serializePendingInvitation = <T extends { createdAt: Date }>(row: T) => ({
+  ...row, createdAt: row.createdAt.toISOString(),
+});
 
-  const rows = await db.groupInvitation.findMany({
-    where: { groupId: group.id, status: 'PENDING' },
-    orderBy: { createdAt: 'desc' },
-    include: {
-      inviter: { select: { id: true, name: true, image: true } },
-      invitee: { select: { id: true, name: true, image: true } },
-    },
-  });
+const getGroupPendingInvitations = async (userId: string, userRole: string, groupId: string) =>
+  (await findPendingGroupInvitations(userId, userRole, groupId)).rows.map(serializePendingInvitation);
 
-  return rows.map((row: any) => ({
-    ...row,
-    createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt || ''),
-  }));
+const getGroupPendingInvitationsPage = async (userId: string, userRole: string, groupId: string, args: GroupQueuePageArgs) => {
+  const { rows, totalCount } = await findPendingGroupInvitations(userId, userRole, groupId, args);
+  const page = groupPage(rows);
+  return { ...page, nodes: page.nodes.map(serializePendingInvitation), totalCount };
 };
 
 const cancelGroupInvitation = async (
@@ -1478,6 +1530,7 @@ const updateGroupLifecycle = async (
 export const GroupService = {
   createGroup,
   getGroups,
+  getGroupDirectoryPage,
   getGroupBySlug,
   getMembersPage,
   joinGroup,
@@ -1495,7 +1548,9 @@ export const GroupService = {
   getGroupInvitePreview,
   acceptGroupInviteLink,
   getGroupJoinRequests,
+  getGroupJoinRequestsPage,
   getGroupPendingInvitations,
+  getGroupPendingInvitationsPage,
   cancelGroupInvitation,
   updateGroupCover,
   updateGroupSettings,
