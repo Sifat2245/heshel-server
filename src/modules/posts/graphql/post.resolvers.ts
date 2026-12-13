@@ -136,6 +136,8 @@ export const postResolvers = {
         after?: string;
         type?: string;
         cuisine?: string;
+        maxTime?: number;
+        tag?: string;
         search?: string;
         authorId?: string;
         groupId?: string;
@@ -146,7 +148,7 @@ export const postResolvers = {
       context: GraphQLContext
     ) => {
       const currentUserId = context.currentUser?.id;
-      const { first = 10, after, type, cuisine, search, authorId, groupId, filter, groupFeatured, groupSort } = args;
+      const { first = 10, after, type, cuisine, maxTime, tag, search, authorId, groupId, filter, groupFeatured, groupSort } = args;
       const limit = Math.min(Math.max(1, first || 10), 50);
       const upperFilter = (filter || '').toUpperCase();
       const isRankedFeed = !authorId && !groupId && (!upperFilter || upperFilter === 'ALL');
@@ -163,6 +165,15 @@ export const postResolvers = {
 
       if (cuisine) {
         where.cuisine = { equals: cuisine, mode: 'insensitive' };
+      }
+
+      if (maxTime && maxTime > 0) {
+        where.preparationTime = { gt: 0, lte: maxTime };
+      }
+
+      const normalizedTag = tag?.trim().replace(/^#+/, '').trim().normalize('NFC').toLowerCase();
+      if (normalizedTag) {
+        where.feedTags = { has: normalizedTag };
       }
 
       if (authorId) {

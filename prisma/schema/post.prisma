@@ -24,6 +24,7 @@ model Post {
   servings        Int?
   cuisine         String?
   categories      String[]    @default([])
+  feedTags        String[]    @default([])
 
   originalPostId  String?
   originalPost    Post?       @relation("Reposts", fields: [originalPostId], references: [id], onDelete: SetNull)
@@ -56,6 +57,7 @@ model Post {
   @@index([deletedAt])
   @@index([createdAt])
   @@index([deletedAt, createdAt])
+  @@index([feedTags], type: Gin)
 }
 
 model GroupPostRevision {

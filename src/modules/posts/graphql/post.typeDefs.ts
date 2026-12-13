@@ -275,6 +275,8 @@ export const postTypeDefs = /* GraphQL */ `
       after: String
       type: String
       cuisine: String
+      maxTime: Int
+      tag: String
       search: String
       authorId: ID
       groupId: ID
