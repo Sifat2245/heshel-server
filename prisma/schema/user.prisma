@@ -27,6 +27,7 @@ model User {
   // Relations
   posts         Post[]
   recipeBookmarks RecipeBookmark[]
+  pantryItems   PantryItem[]
   cookbooks     Cookbook[]
   recipeReviews RecipeReview[]
   likes         Like[]

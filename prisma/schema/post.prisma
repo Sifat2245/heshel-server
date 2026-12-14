@@ -19,6 +19,8 @@ model Post {
   image           String?
   images          String[]    @default([])
   ingredients     Json?
+  // Maintained by the pantry migration and read only by the matching query.
+  pantryIngredientKeys String[] @default([]) @ignore
   instructions    Json?
   preparationTime Int?
   servings        Int?
@@ -58,6 +60,7 @@ model Post {
   @@index([createdAt])
   @@index([deletedAt, createdAt])
   @@index([feedTags], type: Gin)
+  @@index([pantryIngredientKeys], type: Gin)
 }
 
 model GroupPostRevision {

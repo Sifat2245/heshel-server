@@ -4,7 +4,7 @@ import { visiblePosts } from '../posts/post-visibility.js';
 
 const pageSize = 24;
 const person = { id: true, name: true, image: true } satisfies Prisma.UserSelect;
-const recipeSummary = {
+export const recipeSummary = {
   id: true, title: true, image: true, images: true, cuisine: true,
   preparationTime: true, author: { select: person },
 } satisfies Prisma.PostSelect;

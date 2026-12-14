@@ -1,0 +1,9 @@
+model PantryItem {
+  id      String @id @default(cuid())
+  userId  String
+  name    String
+  nameKey String
+  user    User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, nameKey])
+}

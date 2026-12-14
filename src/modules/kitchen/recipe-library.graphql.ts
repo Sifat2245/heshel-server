@@ -100,7 +100,7 @@ export const recipeLibraryTypeDefs = `
   }
 `;
 
-function viewer(context: GraphQLContext) {
+export function requireKitchenViewer(context: GraphQLContext) {
   if (!context.currentUser) throw kitchenError('Sign in to continue.', 'UNAUTHENTICATED');
   return context.currentUser.id;
 }
@@ -108,9 +108,9 @@ function viewer(context: GraphQLContext) {
 export const recipeLibraryResolvers = {
   Query: {
     recipeLibrary: (_parent: unknown, _args: unknown, context: GraphQLContext) =>
-      getRecipeLibrary(context.prisma, viewer(context)),
+      getRecipeLibrary(context.prisma, requireKitchenViewer(context)),
     savedRecipes: (_parent: unknown, args: Parameters<typeof getSavedRecipes>[2], context: GraphQLContext) =>
-      getSavedRecipes(context.prisma, viewer(context), args),
+      getSavedRecipes(context.prisma, requireKitchenViewer(context), args),
     recipeReviews: (_parent: unknown, args: { recipeId: string; after?: string | null }, context: GraphQLContext) =>
       getRecipeReviews(context.prisma, args.recipeId, context.currentUser?.id, args.after),
     recipeReviewPhoto: (_parent: unknown, { reviewId }: { reviewId: string }, context: GraphQLContext) =>
@@ -118,25 +118,25 @@ export const recipeLibraryResolvers = {
   },
   Mutation: {
     createCookbook: (_parent: unknown, { name }: { name: string }, context: GraphQLContext) =>
-      writeCookbook(context.prisma, viewer(context), name),
+      writeCookbook(context.prisma, requireKitchenViewer(context), name),
     renameCookbook: (_parent: unknown, { id, name }: { id: string; name: string }, context: GraphQLContext) =>
-      writeCookbook(context.prisma, viewer(context), name, id),
+      writeCookbook(context.prisma, requireKitchenViewer(context), name, id),
     deleteCookbook: async (_parent: unknown, { id }: { id: string }, context: GraphQLContext) => {
-      const { count } = await context.prisma.cookbook.deleteMany({ where: { id, userId: viewer(context) } });
+      const { count } = await context.prisma.cookbook.deleteMany({ where: { id, userId: requireKitchenViewer(context) } });
       return Boolean(count);
     },
     saveRecipeBookmark: (_parent: unknown, { recipeId, cookbookIds }: { recipeId: string; cookbookIds: string[] }, context: GraphQLContext) =>
-      setRecipeBookmark(context.prisma, viewer(context), recipeId, cookbookIds),
+      setRecipeBookmark(context.prisma, requireKitchenViewer(context), recipeId, cookbookIds),
     removeRecipeBookmark: async (_parent: unknown, { recipeId }: { recipeId: string }, context: GraphQLContext) => {
-      await context.prisma.recipeBookmark.deleteMany({ where: { recipeId, userId: viewer(context) } });
+      await context.prisma.recipeBookmark.deleteMany({ where: { recipeId, userId: requireKitchenViewer(context) } });
       return true;
     },
     importRecipeBookmarks: (_parent: unknown, { cookbookName, recipeIds }: { cookbookName: string; recipeIds: string[] }, context: GraphQLContext) =>
-      importRecipeBookmarks(context.prisma, viewer(context), cookbookName, recipeIds),
+      importRecipeBookmarks(context.prisma, requireKitchenViewer(context), cookbookName, recipeIds),
     saveRecipeReview: (_parent: unknown, { recipeId, input }: { recipeId: string; input: Parameters<typeof saveRecipeReview>[3] }, context: GraphQLContext) =>
-      saveRecipeReview(context.prisma, viewer(context), recipeId, input),
+      saveRecipeReview(context.prisma, requireKitchenViewer(context), recipeId, input),
     deleteRecipeReview: async (_parent: unknown, { recipeId }: { recipeId: string }, context: GraphQLContext) => {
-      await context.prisma.recipeReview.deleteMany({ where: { recipeId, userId: viewer(context) } });
+      await context.prisma.recipeReview.deleteMany({ where: { recipeId, userId: requireKitchenViewer(context) } });
       return true;
     },
   },
