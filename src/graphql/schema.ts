@@ -20,6 +20,8 @@ import { notificationResolvers } from '../modules/notifications/graphql/notifica
 import { recipeLibraryTypeDefs, recipeLibraryResolvers } from '../modules/kitchen/recipe-library.graphql.js';
 import { pantryTypeDefs, pantryResolvers } from '../modules/kitchen/pantry.graphql.js';
 
+import { mealPlannerTypeDefs, mealPlannerResolvers } from '../modules/kitchen/meal-planner.graphql.js';
+
 export const schema = createSchema({
   typeDefs: [
     healthTypeDefs,
@@ -32,6 +34,7 @@ export const schema = createSchema({
     notificationTypeDefs,
     recipeLibraryTypeDefs,
     pantryTypeDefs,
+    mealPlannerTypeDefs,
   ],
   resolvers: [
     healthResolvers,
@@ -44,6 +47,7 @@ export const schema = createSchema({
     notificationResolvers,
     recipeLibraryResolvers,
     pantryResolvers,
+    mealPlannerResolvers,
   ],
 });
 

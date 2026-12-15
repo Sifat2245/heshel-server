@@ -37,6 +37,8 @@ model Post {
   poll            Poll?
   recipeBookmarks RecipeBookmark[]
   recipeReviews   RecipeReview[]
+  mealPlanEntries MealPlanEntry[]
+  mealShoppingRecipes MealShoppingRecipe[]
   hiddenBy        UserHiddenPost[]
   notifications   Notification[]
   groupReports    GroupPostReport[]

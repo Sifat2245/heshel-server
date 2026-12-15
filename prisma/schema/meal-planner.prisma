@@ -1,0 +1,64 @@
+enum MealSlot {
+  BREAKFAST
+  LUNCH
+  DINNER
+}
+
+model MealPlan {
+  id        String               @id @default(cuid())
+  userId    String
+  weekStart DateTime             @db.Date
+  timeZone  String
+  user      User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  entries   MealPlanEntry[]
+  manual    MealShoppingItem[]
+  recipes   MealShoppingRecipe[]
+  checks    MealShoppingCheck[]
+
+  @@unique([userId, weekStart])
+}
+
+model MealPlanEntry {
+  id       String   @id @default(cuid())
+  planId   String
+  date     DateTime @db.Date
+  slot     MealSlot
+  recipeId String?
+  servings Int
+  revision Int      @default(1)
+  plan     MealPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+  recipe   Post?    @relation(fields: [recipeId], references: [id], onDelete: SetNull)
+
+  @@unique([planId, date, slot])
+  @@index([recipeId])
+}
+
+model MealShoppingItem {
+  id     String   @id @default(cuid())
+  planId String
+  text   String
+  plan   MealPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+
+  @@index([planId])
+}
+
+model MealShoppingRecipe {
+  id       String @unique @default(cuid())
+  planId   String
+  recipeId String
+  servings Int
+  revision Int      @default(1)
+  plan     MealPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+  recipe   Post     @relation(fields: [recipeId], references: [id], onDelete: Cascade)
+
+  @@id([planId, recipeId])
+  @@index([recipeId])
+}
+
+model MealShoppingCheck {
+  planId String
+  key    String
+  plan   MealPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+
+  @@id([planId, key])
+}
