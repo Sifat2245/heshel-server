@@ -33,7 +33,7 @@ export const upload = multer({
   },
 });
 
-export const uploadToCloudinary = (buffer: Buffer, folder = 'hesheli'): Promise<string> => {
+export const uploadToCloudinary = (buffer: Buffer, folder = 'hesheli', publicId?: string): Promise<string> => {
   return new Promise((resolve, reject) => {
     if (!env.CLOUDINARY_CLOUD_NAME || !env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) {
       console.warn('[Cloudinary] Missing credentials. Returning base64 data URI fallback for local dev.');
@@ -44,6 +44,7 @@ export const uploadToCloudinary = (buffer: Buffer, folder = 'hesheli'): Promise<
     const uploadStream = cloudinary.uploader.upload_stream(
       {
         folder,
+        ...(publicId ? { public_id: publicId, overwrite: false } : {}),
         resource_type: 'image',
         transformation: [{ quality: 'auto', fetch_format: 'auto' }],
       },

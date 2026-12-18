@@ -1,0 +1,35 @@
+model PostDraft {
+  userId          String
+  id              String
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  version         Int              @default(1)
+  mode            PostType
+  title           String
+  caption         String           @db.Text
+  preview         String
+  hasPhotos       Boolean          @default(false)
+  pollQuestion    String
+  groupId         String?
+  content         Json
+  photoIds        String[]         @default([])
+  photos          PostDraftPhoto[]
+  updatedAt       DateTime         @updatedAt
+  deletedAt       DateTime?
+  publishedPostId String?
+  publishedAt     DateTime?
+
+  @@id([userId, id])
+  @@index([userId, publishedAt, deletedAt, updatedAt, id])
+}
+
+model PostDraftPhoto {
+  userId    String
+  draftId   String
+  id        String
+  draft     PostDraft @relation(fields: [userId, draftId], references: [userId, id], onDelete: Cascade)
+  mimeType  String
+  size      Int
+  bytes     Bytes
+
+  @@id([userId, draftId, id])
+}

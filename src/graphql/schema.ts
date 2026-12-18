@@ -4,6 +4,7 @@ import { healthResolvers } from '../modules/health/graphql/health.resolvers.js';
 import { userTypeDefs } from '../modules/users/graphql/user.typeDefs.js';
 import { userResolvers } from '../modules/users/graphql/user.resolvers.js';
 import { postTypeDefs } from '../modules/posts/graphql/post.typeDefs.js';
+import { postDraftTypeDefs, postDraftResolvers } from '../modules/posts/graphql/post-draft.graphql.js';
 import { postResolvers } from '../modules/posts/graphql/post.resolvers.js';
 import { friendsTypeDefs } from '../modules/friends/graphql/friends.typeDefs.js';
 import { friendsResolvers } from '../modules/friends/graphql/friends.resolvers.js';
@@ -27,6 +28,7 @@ export const schema = createSchema({
     healthTypeDefs,
     userTypeDefs,
     postTypeDefs,
+    postDraftTypeDefs,
     friendsTypeDefs,
     groupTypeDefs,
     searchTypeDefs,
@@ -40,6 +42,7 @@ export const schema = createSchema({
     healthResolvers,
     userResolvers,
     postResolvers,
+    postDraftResolvers,
     friendsResolvers,
     groupResolvers,
     searchResolvers,
