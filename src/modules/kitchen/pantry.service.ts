@@ -96,6 +96,8 @@ function findCandidates(db: PrismaClient, keys: string[], maxTime: number | null
       SELECT p.id, p."ingredients", p."pantryIngredientKeys", score."matchedCount",
           cardinality(p."pantryIngredientKeys") - score."matchedCount" AS "missingCount"
       FROM "Post" p
+      JOIN "User" author ON author.id = p."authorId"
+        AND author.status = 'ACTIVE' AND author."deletedAt" IS NULL
       CROSS JOIN LATERAL (
         SELECT count(*)::integer AS "matchedCount"
         FROM unnest(p."pantryIngredientKeys") AS ingredient(key)

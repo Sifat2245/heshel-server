@@ -1,3 +1,5 @@
+import { unblockedUser } from '../../shared/privacy/user-block.js';
+import { visibleAccount } from '../../shared/privacy/account-visibility.js';
 import type { Prisma } from '../../generated/prisma/client.js';
 import { groupAdminWhere, groupViewerNotBanned } from '../groups/group-visibility.js';
 
@@ -47,12 +49,15 @@ export function visiblePosts(viewerId?: string, includeUnpublished = false): Pri
 
   return {
     deletedAt: null,
-    ...(viewerId ? {
-      author: {
-        blocksIssued: { none: { blockedId: viewerId } },
-        blocksReceived: { none: { blockerId: viewerId } },
-      },
-    } : {}),
+    author: {
+      ...visibleAccount,
+      ...unblockedUser(viewerId),
+    },
     AND: [groupPostAccess(viewerId, true), { OR: audience }, { OR: status }],
   };
+}
+
+export function visibleCommentThread(viewerId: string): Prisma.CommentWhereInput {
+  const user = unblockedUser(viewerId);
+  return { user, OR: [{ parentId: null }, { parent: { user } }] };
 }

@@ -33,12 +33,26 @@ export const upload = multer({
   },
 });
 
-export const uploadToCloudinary = (buffer: Buffer, folder = 'hesheli', publicId?: string): Promise<string> => {
+interface ImageUploadOptions {
+  mimeType?: string;
+  highQuality?: boolean;
+}
+
+export const uploadToCloudinary = (
+  buffer: Buffer, folder = 'hesheli', publicId?: string, options: ImageUploadOptions = {},
+): Promise<string> => {
+  const { highQuality, mimeType = 'image/jpeg' } = options;
+  const jpeg = mimeType === 'image/jpeg' || mimeType === 'image/jpg';
+  const resize = highQuality === false && (jpeg || mimeType === 'image/png');
+  const transformation = highQuality === undefined
+    ? [{ quality: 'auto', fetch_format: 'auto' }]
+    : resize ? [{ crop: 'limit', width: 1920, height: 1920, ...(jpeg ? { quality: 85 } : {}) }] : undefined;
+
   return new Promise((resolve, reject) => {
     if (!env.CLOUDINARY_CLOUD_NAME || !env.CLOUDINARY_API_KEY || !env.CLOUDINARY_API_SECRET) {
       console.warn('[Cloudinary] Missing credentials. Returning base64 data URI fallback for local dev.');
       const base64 = buffer.toString('base64');
-      return resolve(`data:image/jpeg;base64,${base64}`);
+      return resolve(`data:${mimeType};base64,${base64}`);
     }
 
     const uploadStream = cloudinary.uploader.upload_stream(
@@ -46,7 +60,7 @@ export const uploadToCloudinary = (buffer: Buffer, folder = 'hesheli', publicId?
         folder,
         ...(publicId ? { public_id: publicId, overwrite: false } : {}),
         resource_type: 'image',
-        transformation: [{ quality: 'auto', fetch_format: 'auto' }],
+        transformation,
       },
       (error, result) => {
         if (error || !result) {
@@ -62,7 +76,7 @@ export const uploadToCloudinary = (buffer: Buffer, folder = 'hesheli', publicId?
           ) {
             console.warn('[Cloudinary Fallback] Invalid Cloudinary credentials in .env. Returning base64 data URI.');
             const base64 = buffer.toString('base64');
-            return resolve(`data:image/jpeg;base64,${base64}`);
+            return resolve(`data:${mimeType};base64,${base64}`);
           }
 
           return reject(error || new Error('Upload to Cloudinary failed'));

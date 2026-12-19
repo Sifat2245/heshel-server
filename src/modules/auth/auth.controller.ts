@@ -14,7 +14,7 @@ const signup = CatchAsync(async (req: Request, res: Response) => {
 });
 
 const verifyOTP = CatchAsync(async (req: Request, res: Response) => {
-  const result = await AuthService.verifyOTP(req.body, res);
+  const result = await AuthService.verifyOTP(req.body);
   sendResponse(res, {
     statusCode: 200,
     success: true,
@@ -54,7 +54,7 @@ const resetPassword = CatchAsync(async (req: Request, res: Response) => {
 });
 
 const login = CatchAsync(async (req: Request, res: Response) => {
-  const result = await AuthService.login(req.body, res);
+  const result = await AuthService.login(req.body, req, res);
   if ((result as any).requiresVerification) {
     return sendResponse(res, {
       statusCode: 403,
@@ -92,7 +92,7 @@ const getMe = CatchAsync(async (req: Request, res: Response) => {
 });
 
 const changePassword = CatchAsync(async (req: Request, res: Response) => {
-  const result = await AuthService.changePassword(req.user!.id, req.body);
+  const result = await AuthService.changePassword(req, res, req.body);
   sendResponse(res, {
     statusCode: 200,
     success: true,
@@ -102,7 +102,7 @@ const changePassword = CatchAsync(async (req: Request, res: Response) => {
 });
 
 const getSessions = CatchAsync(async (req: Request, res: Response) => {
-  const result = await AuthService.getSessions(req.user!.id, req.session?.token);
+  const result = await AuthService.getSessions(req.user!.id, req.session?.id);
   sendResponse(res, {
     statusCode: 200,
     success: true,
@@ -113,7 +113,7 @@ const getSessions = CatchAsync(async (req: Request, res: Response) => {
 
 const revokeSession = CatchAsync(async (req: Request, res: Response) => {
   const sessionId = req.params.sessionId as string;
-  const result = await AuthService.revokeSession(req.user!.id, sessionId, req.session?.token);
+  const result = await AuthService.revokeSession(req.user!.id, sessionId, req.session?.id);
   sendResponse(res, {
     statusCode: 200,
     success: true,
@@ -123,7 +123,7 @@ const revokeSession = CatchAsync(async (req: Request, res: Response) => {
 });
 
 const revokeOtherSessions = CatchAsync(async (req: Request, res: Response) => {
-  const result = await AuthService.revokeOtherSessions(req.user!.id, req.session?.token);
+  const result = await AuthService.revokeOtherSessions(req.user!.id, req.session?.id);
   sendResponse(res, {
     statusCode: 200,
     success: true,
@@ -132,8 +132,15 @@ const revokeOtherSessions = CatchAsync(async (req: Request, res: Response) => {
   });
 });
 
+const getOwnedGroupsForClosure = CatchAsync(async (req: Request, res: Response) => {
+  const groups = await AuthService.getOwnedGroupsForClosure(req.user!.id);
+  sendResponse(res, {
+    statusCode: 200, success: true, message: 'Owned groups retrieved.', data: groups,
+  });
+});
+
 const deactivateAccount = CatchAsync(async (req: Request, res: Response) => {
-  const result = await AuthService.deactivateAccount(req.user!.id, req.body, res, req);
+  const result = await AuthService.deactivateAccount(req.user!.id, req.body, res);
   sendResponse(res, {
     statusCode: 200,
     success: true,
@@ -143,7 +150,7 @@ const deactivateAccount = CatchAsync(async (req: Request, res: Response) => {
 });
 
 const deleteAccount = CatchAsync(async (req: Request, res: Response) => {
-  const result = await AuthService.deleteAccount(req.user!.id, req.body, res, req);
+  const result = await AuthService.deleteAccount(req.user!.id, req.body, res);
   sendResponse(res, {
     statusCode: 200,
     success: true,
@@ -225,6 +232,7 @@ export const AuthController = {
   getSessions,
   revokeSession,
   revokeOtherSessions,
+  getOwnedGroupsForClosure,
   deactivateAccount,
   deleteAccount,
   getTwoFactorStatus,

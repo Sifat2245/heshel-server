@@ -1,3 +1,5 @@
+import { lockActiveAccount } from '../../lib/auth-security.js';
+import { visibleAccount, visiblePostAuthor } from '../../shared/privacy/account-visibility.js';
 import type { Prisma } from '../../generated/prisma/client.js';
 import crypto from 'node:crypto';
 import prisma from '../../lib/prisma.js';
@@ -99,54 +101,57 @@ const createGroup = async (userId: string, data: CreateGroupInput) => {
   let validInvitedIds: string[] = [];
   if (candidateIds.length > 0) {
     const existingUsers = await prisma.user.findMany({
-      where: { id: { in: candidateIds }, isBanned: false },
+      where: { id: { in: candidateIds }, ...visibleAccount, isBanned: false },
       select: { id: true },
     });
     validInvitedIds = existingUsers.map((u) => u.id);
   }
 
-  const createdGroup = await prisma.group.create({
-    data: {
-      name: name.trim(),
-      slug,
-      description,
-      coverImage,
-      avatar,
-      privacy,
-      discoverability,
-      joinMode: joinMode === 'ADMIN_APPROVAL' ? 'ADMIN_APPROVAL' : 'DIRECT',
-      requiresPostApproval: Boolean(requiresPostApproval),
-      ownerId: userId,
-      createdById: userId,
-      members: {
-        create: [
-          {
-            userId,
-            role: 'ADMIN',
-            isApproved: true,
+  const createdGroup = await prisma.$transaction(async (tx) => {
+    await lockActiveAccount(tx, userId);
+    return tx.group.create({
+      data: {
+        name: name.trim(),
+        slug,
+        description,
+        coverImage,
+        avatar,
+        privacy,
+        discoverability,
+        joinMode: joinMode === 'ADMIN_APPROVAL' ? 'ADMIN_APPROVAL' : 'DIRECT',
+        requiresPostApproval: Boolean(requiresPostApproval),
+        ownerId: userId,
+        createdById: userId,
+        members: {
+          create: [
+            {
+              userId,
+              role: 'ADMIN',
+              isApproved: true,
+            },
+          ],
+        },
+      },
+      include: {
+        owner: {
+          select: { id: true, name: true, image: true },
+        },
+        createdBy: {
+          select: { id: true, name: true, image: true },
+        },
+        members: {
+          include: {
+            user: { select: { id: true, name: true, image: true } },
           },
-        ],
-      },
-    },
-    include: {
-      owner: {
-        select: { id: true, name: true, image: true },
-      },
-      createdBy: {
-        select: { id: true, name: true, image: true },
-      },
-      members: {
-        include: {
-          user: { select: { id: true, name: true, image: true } },
+        },
+        _count: {
+          select: {
+            members: { where: { isApproved: true, user: visibleAccount } },
+            posts: { where: { status: 'PUBLISHED', ...visiblePostAuthor } },
+          },
         },
       },
-      _count: {
-        select: {
-          members: { where: { isApproved: true } },
-          posts: { where: { status: 'PUBLISHED' } },
-        },
-      },
-    },
+    });
   });
 
   if (validInvitedIds.length > 0) {
@@ -226,8 +231,8 @@ const findGroups = async (
     include: {
       _count: {
         select: {
-          members: { where: { isApproved: true } },
-          posts: { where: { status: 'PUBLISHED' } },
+          members: { where: { isApproved: true, user: visibleAccount } },
+          posts: { where: { status: 'PUBLISHED', ...visiblePostAuthor } },
         },
       },
       owner: {
@@ -277,7 +282,7 @@ const getGroupBySlug = async (
         select: { id: true, name: true, image: true },
       },
       members: {
-        where: { isApproved: true },
+        where: { isApproved: true, user: visibleAccount },
         take: Math.max(1, Math.min(100, memberLimit)),
         orderBy: { id: 'asc' },
         include: {
@@ -286,8 +291,8 @@ const getGroupBySlug = async (
       },
       _count: {
         select: {
-          members: { where: { isApproved: true } },
-          posts: { where: { status: 'PUBLISHED' } },
+          members: { where: { isApproved: true, user: visibleAccount } },
+          posts: { where: { status: 'PUBLISHED', ...visiblePostAuthor } },
         },
       },
     },
@@ -417,7 +422,7 @@ const getMembersPage = async (args: GroupMembersPageArgs, viewerId?: string) => 
   if (group.status === 'ARCHIVED' && !isOwner && membership?.role !== 'ADMIN') return empty;
   if ((group.privacy !== 'PUBLIC' || group.discoverability === 'HIDDEN') && !isOwner && !membership) return empty;
 
-  const all: Prisma.GroupMemberWhereInput = { groupId: args.groupId, isApproved: true };
+  const all: Prisma.GroupMemberWhereInput = { groupId: args.groupId, isApproved: true, user: visibleAccount };
   const ownerId = getEffectiveOwnerId(group);
   const admin: Prisma.GroupMemberWhereInput = ownerId
     ? { OR: [{ role: 'ADMIN' }, { userId: ownerId }] }
@@ -624,7 +629,7 @@ const updateMemberRole = async (
     return await tx.groupMember.update({
       where: { id: memberId },
       data: { role: newRole },
-      include: { user: { select: { id: true, name: true, image: true, email: true } } },
+      include: { user: { select: { id: true, name: true, image: true } } },
     });
   });
 };
@@ -1065,7 +1070,7 @@ const getGroupInvitePreview = async (
       group: {
         include: {
           _count: {
-            select: { members: { where: { isApproved: true } } },
+            select: { members: { where: { isApproved: true, user: visibleAccount } } },
           },
         },
       },
@@ -1509,8 +1514,8 @@ const updateGroupLifecycle = async (
         createdBy: { select: { id: true, name: true, image: true } },
         _count: {
           select: {
-            members: { where: { isApproved: true } },
-            posts: { where: { status: 'PUBLISHED' } },
+            members: { where: { isApproved: true, user: visibleAccount } },
+            posts: { where: { status: 'PUBLISHED', ...visiblePostAuthor } },
           },
         },
       },

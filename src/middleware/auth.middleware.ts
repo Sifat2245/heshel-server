@@ -1,11 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import type { Request, Response, NextFunction } from 'express';
 import { fromNodeHeaders } from 'better-auth/node';
-import auth from '../lib/auth.js';
-import prisma from '../lib/prisma.js';
-import jwtUtils from '../shared/utils/jwt.js';
-import cookieUtils from '../shared/utils/cookie.js';
-import { env } from '../config/env.js';
+import { resolveAuthSession } from '../lib/auth-session.js';
 
 export interface AuthenticatedUser {
   id: string;
@@ -30,125 +26,26 @@ declare global {
 
 export const resolveUserFromHeaders = async (
   req: IncomingMessage & { session?: any },
-  overrideToken?: string | null
+  overrideToken?: string | null,
+  forwardCookies?: (cookies: string[]) => void,
 ): Promise<AuthenticatedUser | null> => {
-  // 1. Try explicit token or JWT from Authorization: Bearer <token>
-  const authHeader = req.headers.authorization;
-  let token =
-    overrideToken ||
-    (authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null);
-
-  // 2. Fallback to accessToken cookie
-  if (!token) {
-    token = cookieUtils.getCookie(req as Request, 'accessToken') || null;
-  }
-
-  if (token) {
-    try {
-      const decoded: any = jwtUtils.verifyToken(token, env.JWT_ACCESS_SECRET);
-      if (decoded && decoded.id) {
-        const user = await prisma.user.findUnique({
-          where: { id: decoded.id },
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            image: true,
-            role: true,
-            status: true,
-            isBanned: true,
-            bio: true,
-            coverImage: true,
-            phone: true,
-          },
-        });
-        if (user && user.status !== 'DELETED' && !user.isBanned) {
-          return user as AuthenticatedUser;
-        }
-      }
-    } catch {
-      // Not a JWT, check if it's a Better Auth session token in the Session table
-      try {
-        const dbSession = await prisma.session.findUnique({
-          where: { token },
-        });
-        if (dbSession && new Date(dbSession.expiresAt) > new Date()) {
-          const user = await prisma.user.findUnique({
-            where: { id: dbSession.userId },
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              image: true,
-              role: true,
-              status: true,
-              isBanned: true,
-              bio: true,
-              coverImage: true,
-              phone: true,
-            },
-          });
-          if (user && user.status !== 'DELETED' && !user.isBanned) {
-            req.session = dbSession;
-            return user as AuthenticatedUser;
-          }
-        }
-      } catch {
-        // Fallback to session check below
-      }
-    }
-  }
-
-  // 3. Try Better Auth Session from Cookie / Headers
-  try {
-    const session = await auth.api.getSession({
-      headers: fromNodeHeaders(req.headers),
-    });
-    if (session && session.user) {
-      const user = await prisma.user.findUnique({
-        where: { id: session.user.id },
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          image: true,
-          role: true,
-          status: true,
-          isBanned: true,
-          bio: true,
-          coverImage: true,
-          phone: true,
-        },
-      });
-      if (user && user.status !== 'DELETED' && !user.isBanned) {
-        req.session = session.session;
-        return user as AuthenticatedUser;
-      }
-    }
-  } catch {
-    // Session check failed
-  }
-
-  return null;
+  const headers = fromNodeHeaders(req.headers);
+  if (overrideToken) headers.set('authorization', `Bearer ${overrideToken}`);
+  const result = await resolveAuthSession(headers, forwardCookies);
+  if (!result) return null;
+  req.session = result.session;
+  return result.user;
 };
 
 export const requireAuth = async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const user = await resolveUserFromHeaders(req);
+    const user = await resolveUserFromHeaders(req, null, (cookies) => res.append('Set-Cookie', cookies));
 
     if (!user) {
       return res.status(401).json({
         statusCode: 401,
         success: false,
         message: 'Authentication required. Please log in.',
-      });
-    }
-
-    if (user.isBanned) {
-      return res.status(403).json({
-        statusCode: 403,
-        success: false,
-        message: 'Your account has been suspended by an administrator.',
       });
     }
 
@@ -164,10 +61,10 @@ export const requireAuth = async (req: Request, res: Response, next: NextFunctio
   }
 };
 
-export const optionalAuth = async (req: Request, _res: Response, next: NextFunction) => {
+export const optionalAuth = async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const user = await resolveUserFromHeaders(req);
-    if (user && !user.isBanned) {
+    const user = await resolveUserFromHeaders(req, null, (cookies) => res.append('Set-Cookie', cookies));
+    if (user) {
       req.user = user;
     }
     next();

@@ -60,7 +60,7 @@ export const friendsTypeDefs = /* GraphQL */ `
     friends(userId: ID, search: String): [Friend!]!
     friendRequests: [FriendshipRequest!]!
     friendSuggestions(limit: Int): [Friend!]!
-    blockedUsers: [BlockedUser!]!
+    blockedUsers(accountId: ID): [BlockedUser!]!
     relationshipStatus(targetUserId: ID!): RelationshipStatus!
   }
 
@@ -70,8 +70,8 @@ export const friendsTypeDefs = /* GraphQL */ `
     declineFriendRequest(requestId: ID!): Boolean!
     cancelFriendRequest(receiverId: ID!): Boolean!
     unfriend(friendId: ID!): Boolean!
-    blockUser(userId: ID!): Boolean!
-    unblockUser(userId: ID!): Boolean!
+    blockUser(userId: ID!, accountId: ID): Boolean!
+    unblockUser(userId: ID!, accountId: ID): Boolean!
   }
 `;
 

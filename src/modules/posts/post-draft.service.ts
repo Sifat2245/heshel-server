@@ -295,6 +295,9 @@ export async function publishPostDraft(db: PrismaClient, userId: string, id: str
   const input = publicationInput(existing);
   const content = existing.content as unknown as DraftContent;
   const images = [...(content.legacyImages ?? [])];
+  const preference = existing.photoIds.length ? await db.userPreference.findUnique({
+    where: { userId }, select: { highQualityUploads: true },
+  }) : null;
   for (const photoId of existing.photoIds) {
     const photo = await db.postDraftPhoto.findUnique({
       where: { userId_draftId_id: { userId, draftId: id, id: photoId } },
@@ -302,8 +305,11 @@ export async function publishPostDraft(db: PrismaClient, userId: string, id: str
     });
     if (!photo || photo.bytes.length !== photo.size) throw draftError('Wait for your draft photos to finish saving.');
     const publicId = createHash('sha256').update(userId).update(id).update(photoId).digest('hex');
-    const url = await uploadToCloudinary(Buffer.from(photo.bytes), 'hesheli/posts', publicId);
-    images.push(url.replace(/^data:image\/jpeg;/, `data:${photo.mimeType};`));
+    const url = await uploadToCloudinary(Buffer.from(photo.bytes), 'hesheli/posts', publicId, {
+      mimeType: photo.mimeType,
+      highQuality: preference?.highQualityUploads ?? true,
+    });
+    images.push(url);
   }
   const write = await preparePostCreation(userId, { ...input, images });
   const result = await db.$transaction(async (tx) => {

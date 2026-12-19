@@ -1,7 +1,9 @@
+import { visiblePostAuthor } from '../../shared/privacy/account-visibility.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { Prisma, type Post } from '../../generated/prisma/client.js';
-import { groupPostAccess, visiblePosts } from './post-visibility.js';
+import { unblockedUser } from '../../shared/privacy/user-block.js';
+import { groupPostAccess, visibleCommentThread, visiblePosts } from './post-visibility.js';
 import prisma from '../../lib/prisma.js';
 import { paginationUtils } from '../../shared/pagination/pagination.js';
 import { NotFoundError } from '../../shared/errors/app-error.js';
@@ -11,6 +13,7 @@ import { lockGroupRow } from '../groups/group-visibility.js';
 import { assertNotGroupBanned } from '../groups/group-ban.service.js';
 import { setPostReaction } from './post-reactions.service.js';
 import { env } from '../../config/env.js';
+import { emptyTrash, getTrash, permanentDeletePost, restorePost } from './post-trash.service.js';
 
 const db = prisma as any;
 
@@ -114,6 +117,7 @@ const getFeed = async (query: GetFeedParams, currentUserId?: string) => {
   const where: any = {
     status: 'PUBLISHED',
     deletedAt: null,
+    ...visiblePostAuthor,
   };
 
   if (type && ['CASUAL', 'RECIPE', 'REPOST', 'POLL'].includes(type.toUpperCase())) {
@@ -296,6 +300,7 @@ const getFeed = async (query: GetFeedParams, currentUserId?: string) => {
 
   const formattedPosts = (await filterOriginalPosts(posts, currentUserId)).map((post: any) => ({
     ...post,
+    author: { ...post.author, email: post.authorId === currentUserId ? post.author.email : undefined },
     likeCount: post._count.likes,
     commentCount: post._count.comments,
     repostCount: post._count.reposts,
@@ -346,7 +351,7 @@ const getPostById = async (id: string, currentUserId?: string, includeComments =
         },
       },
       comments: includeComments ? {
-        where: { parentId: null },
+        where: { parentId: null, user: unblockedUser(currentUserId) },
         orderBy: { createdAt: 'desc' },
         include: {
           user: {
@@ -366,6 +371,7 @@ const getPostById = async (id: string, currentUserId?: string, includeComments =
               }
             : false,
           replies: {
+            where: { user: unblockedUser(currentUserId) },
             include: {
               user: {
                 select: {
@@ -428,6 +434,7 @@ const getPostById = async (id: string, currentUserId?: string, includeComments =
 
   return {
     ...withRole,
+    author: { ...post.author, email: post.authorId === currentUserId ? post.author.email : undefined },
     likeCount: post._count.likes,
     commentCount: post._count.comments,
     repostCount: post._count.reposts,
@@ -680,7 +687,7 @@ const toggleLike = async (userId: string, postId: string) => {
 
 const toggleCommentLike = async (userId: string, commentId: string) => {
   const comment = await prisma.comment.findFirst({
-    where: { id: commentId, post: visiblePosts(userId) },
+    where: { id: commentId, post: visiblePosts(userId), ...visibleCommentThread(userId) },
   });
   if (!comment) throw new Error('Comment not found.');
 
@@ -775,7 +782,7 @@ const createComment = async (
   }
 
   if (parentId && !await prisma.comment.findFirst({
-    where: { id: parentId, postId },
+    where: { id: parentId, postId, ...visibleCommentThread(userId) },
     select: { id: true },
   })) {
     throw new Error('Reply target not found on this post.');
@@ -824,7 +831,7 @@ const createComment = async (
 const deletePost = async (userId: string, userRole: string, postId: string) => {
   const post = await prisma.post.findUnique({
     where: { id: postId },
-    include: { group: { include: { members: { where: { userId } } } } },
+    include: { group: { include: { members: { where: { userId, isApproved: true } } } } },
   });
 
   if (!post || post.deletedAt) throw new Error('Post not found.');
@@ -840,131 +847,16 @@ const deletePost = async (userId: string, userRole: string, postId: string) => {
     throw new Error('Not authorized to delete this post.');
   }
 
-  // Soft-delete to trash
-  await prisma.post.update({
-    where: { id: postId },
-    data: { deletedAt: new Date() },
+  const result = await prisma.post.updateMany({
+    where: { id: postId, deletedAt: null },
+    data: {
+      deletedAt: new Date(),
+      ...(!isAuthor ? { status: 'REJECTED', groupFeaturedAt: null } : {}),
+    },
   });
+  if (!result.count) throw new NotFoundError('Post not found.');
 
   return { id: postId, trashed: true };
-};
-
-const getTrash = async (userId: string) => {
-  const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-
-  // Automatically purge any trashed posts that have stayed in trash for over 30 days
-  await prisma.post.deleteMany({
-    where: {
-      authorId: userId,
-      deletedAt: {
-        lt: thirtyDaysAgo,
-      },
-    },
-  });
-
-  // Retrieve valid trashed posts (within 30-day window)
-  const trashedPosts = await prisma.post.findMany({
-    where: {
-      authorId: userId,
-      deletedAt: {
-        gte: thirtyDaysAgo,
-      },
-    },
-    orderBy: {
-      deletedAt: 'desc',
-    },
-    include: {
-      author: {
-        select: {
-          id: true,
-          name: true,
-          image: true,
-        },
-      },
-      _count: {
-        select: {
-          likes: true,
-          comments: true,
-        },
-      },
-    },
-  });
-
-  return trashedPosts.map((p) => {
-    const deletedTime = p.deletedAt ? new Date(p.deletedAt).getTime() : Date.now();
-    const elapsedDays = Math.floor((Date.now() - deletedTime) / (24 * 60 * 60 * 1000));
-    const daysRemaining = Math.max(0, 30 - elapsedDays);
-    return {
-      ...p,
-      daysRemaining,
-      likeCount: p._count.likes,
-      commentCount: p._count.comments,
-    };
-  });
-};
-
-const restorePost = async (userId: string, postId: string) => {
-  const post = await prisma.post.findUnique({
-    where: { id: postId },
-  });
-
-  if (!post || !post.deletedAt) {
-    throw new Error('Post not found in trash.');
-  }
-
-  if (post.authorId !== userId) {
-    throw new Error('Not authorized to restore this post.');
-  }
-  if (post.groupId && post.status === 'REJECTED') throw new Error('This post was removed by group staff.');
-
-  const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-  if (post.deletedAt < thirtyDaysAgo) {
-    await prisma.post.delete({ where: { id: postId } });
-    throw new Error('This post has passed the 30-day trash window and was permanently removed.');
-  }
-
-  const restored = await prisma.post.update({
-    where: { id: postId, OR: [{ groupId: null }, { status: { not: 'REJECTED' } }] },
-    data: { deletedAt: null },
-  });
-
-  return restored;
-};
-
-const permanentDeletePost = async (userId: string, userRole: string, postId: string) => {
-  const post = await prisma.post.findUnique({
-    where: { id: postId },
-  });
-
-  if (!post) {
-    throw new Error('Post not found.');
-  }
-
-  const isAuthor = post.authorId === userId;
-  const isPlatformStaff = ['ADMIN', 'MODERATOR'].includes(userRole);
-
-  if (!isAuthor && !isPlatformStaff) {
-    throw new Error('Not authorized to permanently delete this post.');
-  }
-
-  await prisma.post.delete({
-    where: { id: postId },
-  });
-
-  return { id: postId, permanentlyDeleted: true };
-};
-
-const emptyTrash = async (userId: string) => {
-  const result = await prisma.post.deleteMany({
-    where: {
-      authorId: userId,
-      deletedAt: {
-        not: null,
-      },
-    },
-  });
-
-  return { count: result.count };
 };
 
 const formatPoll = (

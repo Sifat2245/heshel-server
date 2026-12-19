@@ -1,12 +1,15 @@
+import { randomUUID } from 'node:crypto';
+import type { Prisma } from '../../generated/prisma/client.js';
 import prisma from '../../lib/prisma.js';
+import { groupOwnerWhere } from '../groups/group-visibility.js';
+import { getContactVisibility } from '../../shared/privacy/profile-contact.js';
 import auth from '../../lib/auth.js';
 import tokenUtils from '../../shared/utils/token.js';
-import jwtUtils from '../../shared/utils/jwt.js';
-import cookieUtils from '../../shared/utils/cookie.js';
-import { envVariables } from '../../config/env.js';
-import { AppError, UnauthorizedError, ValidationError, ForbiddenError, NotFoundError } from '../../shared/errors/app-error.js';
+import { fromNodeHeaders } from 'better-auth/node';
+import { validateNewPassword, lockActiveAccount, revokePendingSignIns } from '../../lib/auth-security.js';
+import { disconnectAuthSessions, disconnectUserSessions } from '../../realtime/socket.js';
+import { AppError, ConflictError, UnauthorizedError, ValidationError, ForbiddenError, NotFoundError } from '../../shared/errors/app-error.js';
 import type { Request, Response } from 'express';
-import crypto from 'crypto';
 
 export interface SignupInput {
   name: string;
@@ -34,45 +37,21 @@ export interface ResetPasswordInput {
 const signup = async (data: SignupInput) => {
   const { name, email, password, phone } = data;
 
-  if (!email || !email.includes('@')) {
+  if (typeof email !== 'string' || !email.includes('@')) {
     throw new ValidationError('A valid email address is required.');
   }
-  if (!name || name.trim().length < 2) {
+  if (typeof name !== 'string' || name.trim().length < 2) {
     throw new ValidationError('Full name is required.');
   }
-  if (!password || password.length < 6) {
-    throw new ValidationError('Password must be at least 6 characters.');
-  }
+  validateNewPassword(password);
 
   const normalizedEmail = email.trim().toLowerCase();
 
-  // Check if user already exists
   const existingUser = await prisma.user.findUnique({
     where: { email: normalizedEmail },
-    include: { accounts: true },
+    select: { id: true },
   });
-
-  if (existingUser) {
-    if (existingUser.emailVerified) {
-      throw new ValidationError('An account with this email already exists. Please log in.');
-    } else {
-      // Re-trigger OTP verification for unverified account
-      try {
-        await (auth.api as any).sendVerificationOTP({
-          body: { email: normalizedEmail, type: 'email-verification' },
-        });
-      } catch (err) {
-        console.warn('[Signup Resend OTP Warning]:', err);
-      }
-
-      return {
-        success: true,
-        message: 'Account already created. A new 6-digit verification code has been sent to your email.',
-        email: normalizedEmail,
-        requiresVerification: true,
-      };
-    }
-  }
+  if (existingUser) return resendOTP(normalizedEmail);
 
   // Create user via Better Auth with emailOTP plugin
   const result = await auth.api.signUpEmail({
@@ -103,424 +82,159 @@ const signup = async (data: SignupInput) => {
   };
 };
 
-const verifyOTP = async (data: VerifyOtpInput, res: Response) => {
+const verifyOTP = async (data: VerifyOtpInput) => {
   const { email, otp } = data;
-
-  if (!email || !otp) {
-    throw new ValidationError('Both email and 6-digit verification code are required.');
+  if (typeof email !== 'string' || typeof otp !== 'string' || !/^\d{6}$/.test(otp.trim())) {
+    throw new ValidationError('Enter your email and the 6-digit verification code.');
   }
 
-  const normalizedEmail = email.trim().toLowerCase();
-  const cleanOtp = otp.trim();
-
-  // Call Better Auth emailOTP plugin verifyEmailOTP
-  let verifyResult: any;
   try {
-    verifyResult = await (auth.api as any).verifyEmailOTP({
-      body: {
-        email: normalizedEmail,
-        otp: cleanOtp,
-      },
+    const result = await auth.api.verifyEmailOTP({
+      body: { email: email.trim().toLowerCase(), otp: otp.trim() },
     });
-  } catch (err: any) {
-    throw new ValidationError(err.message || 'Invalid or expired verification code.');
+    return {
+      success: true,
+      message: 'Email verified. Log in with your password to continue.',
+      user: result.user,
+    };
+  } catch {
+    throw new ValidationError('Invalid or expired verification code.');
   }
-
-  if (!verifyResult || !verifyResult.status) {
-    throw new ValidationError('Verification code is invalid or has expired.');
-  }
-
-  // Fetch full user record
-  const user = await prisma.user.findUnique({
-    where: { email: normalizedEmail },
-    select: {
-      id: true,
-      name: true,
-      email: true,
-      emailVerified: true,
-      role: true,
-      image: true,
-      bio: true,
-      coverImage: true,
-      phone: true,
-      isBanned: true,
-      twoFactorEnabled: true,
-      emailOtpEnabled: true,
-      totpEnabled: true,
-      twoFactors: {
-        where: { verified: true },
-        select: { id: true },
-      },
-      createdAt: true,
-    },
-  });
-
-  if (!user) {
-    throw new AppError('User not found after verification.', 404);
-  }
-
-  // Create persistent session (10 years)
-  const sessionToken = crypto.randomUUID();
-  const session = await prisma.session.create({
-    data: {
-      userId: user.id,
-      token: sessionToken,
-      expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 1 year
-    },
-  });
-
-  // Generate non-expiring JWT token
-  const token = tokenUtils.generateUserToken({
-    id: user.id,
-    email: user.email,
-    name: user.name,
-    role: user.role,
-    image: user.image,
-  });
-
-  // Set secure HTTPS cookies
-  tokenUtils.setAccessTokenCookie(res, token);
-  tokenUtils.setBetterAuthSessionCookie(res, sessionToken);
-
-  return {
-    success: true,
-    message: 'Email verified successfully! You are now logged in.',
-    user,
-    token,
-    session: {
-      id: session.id,
-      token: session.token,
-      expiresAt: session.expiresAt,
-    },
-  };
 };
 
 const resendOTP = async (email: string) => {
-  if (!email || !email.includes('@')) {
-    throw new ValidationError('A valid email address is required to resend the code.');
+  if (typeof email !== 'string' || !email.includes('@')) {
+    throw new ValidationError('Enter a valid email address.');
   }
-
   const normalizedEmail = email.trim().toLowerCase();
   const user = await prisma.user.findUnique({
     where: { email: normalizedEmail },
+    select: { emailVerified: true, status: true, isBanned: true },
   });
-
-  if (!user) {
-    throw new ValidationError('No account found with this email.');
+  if (user && !user.emailVerified && user.status === 'ACTIVE' && !user.isBanned) {
+    await auth.api.sendVerificationOTP({
+      body: { email: normalizedEmail, type: 'email-verification' },
+    });
   }
-
-  if (user.emailVerified) {
-    throw new ValidationError('This account is already verified. Please log in.');
-  }
-
-  await (auth.api as any).sendVerificationOTP({
-    body: {
-      email: normalizedEmail,
-      type: 'email-verification',
-    },
-  });
-
   return {
     success: true,
-    message: 'A fresh 6-digit code has been sent to your email address.',
+    message: 'If your account needs verification, a new code will be sent.',
     email: normalizedEmail,
+    requiresVerification: true,
   };
 };
 
 const forgotPassword = async (email: string) => {
-  if (!email || !email.includes('@')) {
-    throw new ValidationError('A valid email address is required.');
+  if (typeof email !== 'string' || !email.includes('@')) {
+    throw new ValidationError('Enter a valid email address.');
   }
-
   const normalizedEmail = email.trim().toLowerCase();
-
-  // Better Auth creates the verification record and triggers sendVerificationOTP({ type: 'forget-password' })
-  await (auth.api as any).requestPasswordResetEmailOTP({
-    body: { email: normalizedEmail },
-  });
-
+  await auth.api.requestPasswordResetEmailOTP({ body: { email: normalizedEmail } });
   return {
     success: true,
-    message: 'If an account exists with this email, a 6-digit password reset code has been sent.',
+    message: 'If an account exists with this email, a 6-digit reset code will be sent.',
     email: normalizedEmail,
   };
 };
 
 const resetPassword = async (data: ResetPasswordInput) => {
   const { email, otp, password } = data;
-
-  if (!email || !otp || !password) {
-    throw new ValidationError('Email, 6-digit verification code, and new password are required.');
+  if (typeof email !== 'string' || typeof otp !== 'string' || !/^\d{6}$/.test(otp.trim())) {
+    throw new ValidationError('Enter your email and the 6-digit reset code.');
   }
-
-  if (password.length < 6) {
-    throw new ValidationError('Password must be at least 6 characters long.');
-  }
-
-  const normalizedEmail = email.trim().toLowerCase();
-  const cleanOtp = otp.trim();
+  validateNewPassword(password);
 
   try {
-    await (auth.api as any).resetPasswordEmailOTP({
-      body: {
-        email: normalizedEmail,
-        otp: cleanOtp,
-        password,
-      },
+    await auth.api.resetPasswordEmailOTP({
+      body: { email: email.trim().toLowerCase(), otp: otp.trim(), password },
     });
-  } catch (err: any) {
-    throw new ValidationError(err.message || 'Invalid or expired verification code.');
-  }
-
-  // Revoke active sessions for security as required by Phase 1 specification
-  const user = await prisma.user.findUnique({
-    where: { email: normalizedEmail },
-    select: { id: true },
-  });
-
-  if (user) {
-    await prisma.session.deleteMany({
-      where: { userId: user.id },
-    });
+  } catch {
+    throw new ValidationError('Invalid or expired reset code. You can request a new one.');
   }
 
   return {
     success: true,
-    message: 'Password reset successfully! You can now log in with your new password.',
+    message: 'Password reset successfully. Log in with your new password.',
   };
 };
 
-const login = async (data: LoginInput, res: Response) => {
-  const { email, password } = data;
+function forwardAuthCookies(response: Response, headers: Headers) {
+  const cookies = headers.getSetCookie();
+  if (cookies.length) response.append('Set-Cookie', cookies);
+}
 
-  if (!email || !password) {
+const login = async (data: LoginInput, req: Request, res: Response) => {
+  const { email, password } = data;
+  if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
     throw new ValidationError('Email and password are required.');
   }
 
   const normalizedEmail = email.trim().toLowerCase();
-  const aliasEmail = normalizedEmail.endsWith('@hesheli.com')
-    ? normalizedEmail.replace('@hesheli.com', '@heshel.com')
-    : normalizedEmail.endsWith('@heshel.com')
-    ? normalizedEmail.replace('@heshel.com', '@hesheli.com')
-    : normalizedEmail;
-
-  // Find user in database with domain alias flexibility
-  const user = await prisma.user.findFirst({
-    where: {
-      OR: [{ email: normalizedEmail }, { email: aliasEmail }],
-    },
-    select: {
-      id: true,
-      name: true,
-      email: true,
-      emailVerified: true,
-      role: true,
-      status: true,
-      deletedAt: true,
-      deactivatedUntil: true,
-      image: true,
-      bio: true,
-      coverImage: true,
-      phone: true,
-      isBanned: true,
-      twoFactorEnabled: true,
-      emailOtpEnabled: true,
-      totpEnabled: true,
-      twoFactors: {
-        where: { verified: true },
-        select: { id: true },
-      },
-      createdAt: true,
-    },
+  let account = await prisma.user.findUnique({
+    where: { email: normalizedEmail },
+    select: { id: true, email: true },
   });
+  const aliasEmail = normalizedEmail.endsWith('@hesheli.com')
+    ? normalizedEmail.replace(/@hesheli\.com$/, '@heshel.com')
+    : normalizedEmail.endsWith('@heshel.com')
+      ? normalizedEmail.replace(/@heshel\.com$/, '@hesheli.com')
+      : normalizedEmail;
+  if (!account && aliasEmail !== normalizedEmail) {
+    account = await prisma.user.findUnique({ where: { email: aliasEmail }, select: { id: true, email: true } });
+  }
+  const loginEmail = account?.email ?? normalizedEmail;
+  const headers = fromNodeHeaders(req.headers);
+  if (req.ip) headers.set('x-forwarded-for', req.ip);
 
-  if (!user) {
+  const response = await auth.api.signInEmail({
+    body: { email: loginEmail, password },
+    headers,
+    asResponse: true,
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    if (result.code === 'EMAIL_NOT_VERIFIED' && account) {
+      await resendOTP(loginEmail);
+      return {
+        success: false,
+        requiresVerification: true,
+        email: loginEmail,
+        message: 'Verify your email using the 6-digit code.',
+      };
+    }
     throw new UnauthorizedError('Invalid email or password.');
   }
 
-  if (user.status === 'DELETED') {
-    throw new ForbiddenError('This account has been deleted and can no longer be accessed.');
-  }
-
-  if (user.isBanned) {
-    throw new ForbiddenError('Your account has been suspended. Please contact support.');
-  }
-
-  // Check email verification status
-  if (!user.emailVerified) {
-    try {
-      await (auth.api as any).sendVerificationOTP({
-        body: { email: normalizedEmail, type: 'email-verification' },
-      });
-    } catch (err) {
-      console.warn('[Login Unverified OTP Resend]:', err);
-    }
-
-    return {
-      success: false,
-      requiresVerification: true,
-      email: user.email,
-      message: 'Your email is not verified yet. We have sent a 6-digit verification code to your email.',
-    };
-  }
-
-  // Authenticate password with Better Auth
-  let signInResponse: any;
-  try {
-    signInResponse = await auth.api.signInEmail({
-      body: {
-        email: user.email,
-        password,
-      },
-      asResponse: true,
-    });
-  } catch (err: any) {
-    throw new UnauthorizedError(err.message || 'Invalid email or password.');
-  }
-
-  if (!signInResponse || !signInResponse.ok) {
-    let errMessage = 'Invalid email or password.';
-    try {
-      const errJson = await signInResponse.json();
-      if (errJson?.message) errMessage = errJson.message;
-    } catch {}
-    throw new UnauthorizedError(errMessage);
-  }
-
-  // Forward all Better Auth session cookies to Express response
-  const setCookieHeaders = typeof signInResponse.headers.getSetCookie === 'function'
-    ? signInResponse.headers.getSetCookie()
-    : [signInResponse.headers.get('set-cookie')].filter(Boolean);
-
-  for (const cookie of setCookieHeaders) {
-    res.append('Set-Cookie', cookie);
-  }
-
-  let signInData: any = {};
-  try {
-    signInData = await signInResponse.json();
-  } catch {}
-
-  const hasTotp = Boolean(user.totpEnabled || (user.twoFactors && user.twoFactors.length > 0));
-  const hasEmail = Boolean(user.emailOtpEnabled);
-  const is2FA = Boolean(user.twoFactorEnabled) && (hasTotp || hasEmail);
-
-  // If two factor authentication is required, return challenge response immediately
-  if (signInData?.twoFactorRedirect || user.twoFactorEnabled || is2FA) {
+  forwardAuthCookies(res, response.headers);
+  if (result.twoFactorRedirect) {
+    const status = account ? await getTwoFactorStatus(account.id) : null;
     const methods: string[] = [];
-    if (hasTotp) methods.push('totp');
-    if (hasEmail) methods.push('otp');
-    if (methods.length === 0) {
-      if (signInData?.twoFactorMethods?.length) {
-        methods.push(...signInData.twoFactorMethods);
-      } else {
-        methods.push('otp');
-      }
-    }
-
+    if (status?.totpEnabled) methods.push('totp', 'backup');
+    if (status?.emailOtpEnabled) methods.push('otp');
     return {
       success: true,
       twoFactorRedirect: true,
       twoFactorMethods: methods,
-      email: user.email,
-      message: 'Two-factor authentication required. Please enter your 6-digit verification code.',
+      email: loginEmail,
+      message: 'Complete two-factor authentication to continue.',
     };
   }
-
-  const sessionToken = signInData?.session?.token || crypto.randomUUID();
-
-  // Reactivate account if it was deactivated
-  let reactivated = false;
-  if (user.status === 'DEACTIVATED') {
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
-        status: 'ACTIVE',
-        deactivatedUntil: null,
-      },
-    });
-    reactivated = true;
-  }
-
-  // Generate non-expiring JWT token
-  const token = tokenUtils.generateUserToken({
-    id: user.id,
-    email: user.email,
-    name: user.name,
-    role: user.role,
-    image: user.image,
-  });
-
-  // Set secure HTTPS cookies
-  tokenUtils.setAccessTokenCookie(res, token);
-
   return {
     success: true,
-    message: reactivated ? 'Welcome back! Your account has been reactivated.' : 'Logged in successfully.',
-    user: {
-      ...user,
-      status: 'ACTIVE',
-      deactivatedUntil: null,
-    },
-    token,
-    session: signInData?.session || {
-      token: sessionToken,
-    },
+    message: 'Logged in successfully.',
+    user: result.user,
+    token: result.token,
   };
 };
 
-const logout = async (userIdOrReq?: string | Request, res?: Response) => {
-  let req: Request | undefined;
-  let resolvedUserId: string | undefined;
-  let rawSessionToken: string | undefined;
-
-  if (typeof userIdOrReq === 'string') {
-    resolvedUserId = userIdOrReq;
-  } else if (userIdOrReq && typeof userIdOrReq === 'object') {
-    req = userIdOrReq as Request;
-    resolvedUserId = (req as any)?.user?.id;
+const logout = async (req: Request, res: Response) => {
+  const sessionId = req.session?.id;
+  if (sessionId && req.user) {
+    await prisma.session.deleteMany({ where: { id: sessionId, userId: req.user.id } });
+    disconnectAuthSessions([sessionId]);
   }
-
-  if (req) {
-    if (!resolvedUserId) {
-      const authHeader = req.headers?.authorization;
-      const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
-      const cookieToken = (req.cookies as any)?.accessToken || cookieUtils.getCookie(req, 'accessToken');
-      const token = bearerToken || cookieToken;
-
-      if (token) {
-        const decoded = jwtUtils.decodeToken(token) as any;
-        if (decoded?.id) resolvedUserId = decoded.id;
-      }
-    }
-
-    const sessionCookie = (req.cookies as any)?.['heshel.session_token'] ||
-      (req ? cookieUtils.getCookie(req, 'heshel.session_token') : undefined);
-
-    if (sessionCookie) {
-      rawSessionToken = sessionCookie.split('.')[0];
-    }
-  }
-
-  if (resolvedUserId) {
-    await prisma.session.deleteMany({
-      where: { userId: resolvedUserId },
-    });
-  }
-  if (rawSessionToken) {
-    await prisma.session.deleteMany({
-      where: { token: rawSessionToken },
-    });
-  }
-
-  if (res) {
-    tokenUtils.clearAuthCookies(res, req);
-  }
-
-  return {
-    success: true,
-    message: 'Logged out successfully.',
-  };
+  tokenUtils.clearAuthCookies(res);
+  return { success: true, message: 'Logged out successfully.' };
 };
 
 const getMe = async (userId: string) => {
@@ -597,7 +311,7 @@ const getMe = async (userId: string) => {
     interests: profile?.interests || '',
     website: profile?.website || '',
     socialLinks: profile?.socialLinks || '',
-    contactVisibility: profile?.contactVisibility || 'PUBLIC',
+    ...getContactVisibility(profile),
     birthdayVisibility: profile?.birthdayVisibility || 'FRIENDS',
     twoFactorEnabled: Boolean(user.twoFactorEnabled),
     emailOtpEnabled: Boolean(user.emailOtpEnabled),
@@ -610,46 +324,32 @@ const getMe = async (userId: string) => {
 };
 
 const changePassword = async (
-  userId: string,
-  data: { currentPassword?: string; newPassword?: string }
+  req: Request,
+  res: Response,
+  data: { currentPassword?: string; newPassword?: string },
 ) => {
   const { currentPassword, newPassword } = data;
-  if (!currentPassword || !newPassword) {
-    throw new ValidationError('Current password and new password are required.');
+  if (typeof currentPassword !== 'string' || !currentPassword) {
+    throw new ValidationError('Enter your current password.');
   }
-  if (newPassword.length < 6) {
-    throw new ValidationError('New password must be at least 6 characters long.');
-  }
-
-  const account = await prisma.account.findFirst({
-    where: { userId, providerId: 'credential' },
+  validateNewPassword(newPassword);
+  const userId = req.user!.id;
+  const previousSessions = await prisma.session.findMany({
+    where: { userId },
+    select: { id: true },
   });
-
-  if (!account || !account.password) {
-    throw new ValidationError('No password-based credential account found for this user.');
-  }
-
-  const { verifyPassword, hashPassword } = await import('better-auth/crypto');
-  const isMatch = await verifyPassword({
-    hash: account.password,
-    password: currentPassword,
+  const response = await auth.api.changePassword({
+    headers: fromNodeHeaders(req.headers),
+    body: { currentPassword, newPassword, revokeOtherSessions: true },
+    asResponse: true,
   });
+  const result = await response.json();
+  if (!response.ok) throw new ValidationError(result.message || 'Could not change your password.');
 
-  if (!isMatch) {
-    throw new ValidationError('Current password does not match.');
-  }
-
-  const hashedPassword = await hashPassword(newPassword);
-
-  await prisma.account.update({
-    where: { id: account.id },
-    data: { password: hashedPassword },
-  });
-
-  return {
-    success: true,
-    message: 'Password changed successfully! Please keep your new password safe.',
-  };
+  forwardAuthCookies(res, response.headers);
+  await revokePendingSignIns(userId);
+  disconnectAuthSessions(previousSessions.map(({ id }) => id));
+  return { success: true, message: 'Password changed. Other devices have been signed out.' };
 };
 
 function parseUserAgent(ua?: string | null): { device: string; type: 'MOBILE' | 'DESKTOP' } {
@@ -688,224 +388,149 @@ function formatRelativeTime(date: Date): string {
   return new Date(date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
-const getSessions = async (userId: string, currentToken?: string) => {
+const getSessions = async (userId: string, currentSessionId?: string) => {
   const sessions = await prisma.session.findMany({
-    where: { userId },
+    where: { userId, expiresAt: { gt: new Date() } },
     orderBy: { updatedAt: 'desc' },
+    select: { id: true, userAgent: true, ipAddress: true, createdAt: true, updatedAt: true },
   });
-
-  if (!sessions.length) {
-    return [
-      {
-        id: 'current-session',
-        device: 'Current Web Browser',
-        type: 'DESKTOP',
-        ipAddress: '127.0.0.1',
-        location: 'Dhaka, Bangladesh',
-        lastActive: 'Active now',
-        activeNow: true,
-      },
-    ];
-  }
-
-  return sessions.map((s, index) => {
-    const isCurrent = currentToken ? s.token === currentToken : index === 0;
-    const parsed = parseUserAgent(s.userAgent);
-    return {
-      id: s.id,
-      device: parsed.device,
-      type: parsed.type,
-      ipAddress: s.ipAddress || '127.0.0.1',
-      location: 'Dhaka, Bangladesh',
-      lastActive: isCurrent ? 'Active now' : `Active ${formatRelativeTime(s.updatedAt || s.createdAt)}`,
-      createdAt: s.createdAt,
-      updatedAt: s.updatedAt,
-      expiresAt: s.expiresAt,
-      activeNow: isCurrent,
-    };
-  });
+  return sessions.map((session) => ({
+    id: session.id,
+    ...parseUserAgent(session.userAgent),
+    ipAddress: session.ipAddress || null,
+    lastActive: formatRelativeTime(session.updatedAt),
+    activeNow: session.id === currentSessionId,
+  }));
 };
 
-const revokeSession = async (userId: string, sessionId: string, currentToken?: string) => {
-  const session = await prisma.session.findUnique({
-    where: { id: sessionId },
-  });
-
-  if (!session || session.userId !== userId) {
-    throw new NotFoundError('Session not found or already signed out.');
-  }
-
-  await prisma.session.delete({
-    where: { id: sessionId },
-  });
-
-  const isCurrentSession = currentToken ? session.token === currentToken : false;
-
+const revokeSession = async (userId: string, sessionId: string, currentSessionId?: string) => {
+  const revoked = await prisma.session.deleteMany({ where: { id: sessionId, userId } });
+  if (!revoked.count) throw new NotFoundError('Session not found or already signed out.');
+  disconnectAuthSessions([sessionId]);
+  const isCurrentSession = sessionId === currentSessionId;
   return {
     success: true,
     isCurrentSession,
-    message: isCurrentSession
-      ? 'Current session revoked. You have been signed out.'
-      : 'Device session revoked successfully.',
+    message: isCurrentSession ? 'You have been signed out.' : 'Device signed out.',
   };
 };
 
-const revokeOtherSessions = async (userId: string, currentToken?: string) => {
-  if (currentToken) {
-    await prisma.session.deleteMany({
-      where: {
-        userId,
-        NOT: { token: currentToken },
-      },
-    });
-  } else {
-    const latest = await prisma.session.findFirst({
-      where: { userId },
-      orderBy: { updatedAt: 'desc' },
-    });
-    if (latest) {
-      await prisma.session.deleteMany({
-        where: {
-          userId,
-          NOT: { id: latest.id },
-        },
-      });
-    }
-  }
-
-  return {
-    success: true,
-    message: 'Logged out of all other sessions successfully.',
-  };
+const revokeOtherSessions = async (userId: string, currentSessionId?: string) => {
+  if (!currentSessionId) throw new UnauthorizedError('Log in again to manage your sessions.');
+  const revoked = await prisma.$queryRaw<{ id: string }[]>`
+    DELETE FROM "Session" WHERE "userId" = ${userId} AND "id" <> ${currentSessionId} RETURNING "id"
+  `;
+  disconnectAuthSessions(revoked.map(({ id }) => id));
+  return { success: true, message: 'Logged out of all other sessions successfully.' };
 };
+
+function ownedGroupsFilter(userId: string): Prisma.GroupWhereInput {
+  return { ...groupOwnerWhere(userId), status: { not: 'DELETED' } };
+}
+
+const getOwnedGroupsForClosure = async (userId: string) => prisma.group.findMany({
+  where: ownedGroupsFilter(userId),
+  select: { name: true, slug: true, status: true },
+  orderBy: [{ name: 'asc' }, { id: 'asc' }],
+});
 
 const deactivateAccount = async (
   userId: string,
   data: { password?: string; durationDays?: number | null },
-  res?: Response,
-  req?: Request
+  res: Response,
 ) => {
-  const { password, durationDays } = data;
-  if (!password) {
-    throw new ValidationError('Password is required to confirm account deactivation.');
+  if (data.durationDays != null && data.durationDays !== 0) {
+    throw new ValidationError('Your account will stay hidden until you sign in again. Choose manual reactivation.');
   }
 
-  const account = await prisma.account.findFirst({
-    where: { userId, providerId: 'credential' },
+  await prisma.$transaction(async (tx) => {
+    await lockActiveAccount(tx, userId);
+    await verifyUserPassword(userId, data.password, tx);
+    await tx.user.update({
+      where: { id: userId },
+      data: { status: 'DEACTIVATED', deactivatedUntil: null },
+    });
+    await tx.session.deleteMany({ where: { userId } });
+    await revokePendingSignIns(userId, tx);
   });
 
-  if (!account || !account.password) {
-    throw new ValidationError('No password-based credential account found for this user.');
-  }
-
-  const { verifyPassword } = await import('better-auth/crypto');
-  const isMatch = await verifyPassword({
-    hash: account.password,
-    password,
-  });
-
-  if (!isMatch) {
-    throw new UnauthorizedError('Incorrect password. Please verify your current password.');
-  }
-
-  const deactivatedUntil =
-    durationDays && durationDays > 0
-      ? new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000)
-      : null;
-
-  await prisma.user.update({
-    where: { id: userId },
-    data: {
-      status: 'DEACTIVATED',
-      deactivatedUntil,
-    },
-  });
-
-  // Revoke all active sessions for this user
-  await prisma.session.deleteMany({
-    where: { userId },
-  });
-
-  if (res) {
-    tokenUtils.clearAuthCookies(res, req);
-  }
-
-  return {
-    success: true,
-    message: deactivatedUntil
-      ? `Your account has been deactivated for ${durationDays} days. Logging in will reactivate it.`
-      : 'Your account has been deactivated. Logging in anytime will reactivate it.',
-  };
+  disconnectUserSessions(userId);
+  tokenUtils.clearAuthCookies(res);
+  return { success: true, message: 'Your account is hidden. Sign in again to reactivate it.' };
 };
 
-const deleteAccount = async (
-  userId: string,
-  data: { password?: string },
-  res?: Response,
-  req?: Request
-) => {
-  const { password } = data;
-  if (!password) {
-    throw new ValidationError('Password is required to confirm account deletion.');
-  }
+const deleteAccount = async (userId: string, data: { password?: string }, res: Response) => {
+  await prisma.$transaction(async (tx) => {
+    const account = await lockActiveAccount(tx, userId);
+    await verifyUserPassword(userId, data.password, tx);
+    const group = await tx.group.findFirst({
+      where: ownedGroupsFilter(userId),
+      select: { id: true },
+    });
+    if (group) throw new ConflictError('Transfer ownership of your groups before closing your account.');
 
-  const account = await prisma.account.findFirst({
-    where: { userId, providerId: 'credential' },
+    // Preserve the user ID for shared discussions and moderation records.
+    await tx.user.update({
+      where: { id: userId },
+      data: {
+        status: 'DELETED',
+        deletedAt: new Date(),
+        deactivatedUntil: null,
+        name: 'Deleted member',
+        email: `${randomUUID()}@deleted.heshel.invalid`,
+        emailVerified: false,
+        image: null,
+        bio: null,
+        coverImage: null,
+        phone: null,
+        twoFactorEnabled: false,
+        emailOtpEnabled: false,
+        totpEnabled: false,
+      },
+    });
+
+    await tx.session.deleteMany({ where: { userId } });
+    await revokePendingSignIns(userId, tx);
+    await tx.verification.deleteMany({
+      where: { identifier: { in: [
+        `email-verification-otp-${account.email}`,
+        `forget-password-otp-${account.email}`,
+        `sign-in-otp-${account.email}`,
+      ] } },
+    });
+    await tx.account.deleteMany({ where: { userId } });
+    await tx.passkey.deleteMany({ where: { userId } });
+    await tx.twoFactor.deleteMany({ where: { userId } });
+    await tx.userProfile.deleteMany({ where: { userId } });
+    await tx.userPreference.deleteMany({ where: { userId } });
+    await tx.notificationPreference.deleteMany({ where: { userId } });
+    await tx.recentSearch.deleteMany({ where: { userId } });
+    await tx.postDraft.deleteMany({ where: { userId } });
+    await tx.cookbook.deleteMany({ where: { userId } });
+    await tx.recipeBookmark.deleteMany({ where: { userId } });
+    await tx.pantryItem.deleteMany({ where: { userId } });
+    await tx.mealPlan.deleteMany({ where: { userId } });
   });
 
-  if (!account || !account.password) {
-    throw new ValidationError('No password-based credential account found for this user.');
-  }
-
-  const { verifyPassword } = await import('better-auth/crypto');
-  const isMatch = await verifyPassword({
-    hash: account.password,
-    password,
-  });
-
-  if (!isMatch) {
-    throw new UnauthorizedError('Incorrect password. Please verify your current password.');
-  }
-
-  // Soft delete: keep row and relations, mark status as DELETED, record deletedAt
-  await prisma.user.update({
-    where: { id: userId },
-    data: {
-      status: 'DELETED',
-      deletedAt: new Date(),
-    },
-  });
-
-  // Revoke all active sessions immediately
-  await prisma.session.deleteMany({
-    where: { userId },
-  });
-
-  if (res) {
-    tokenUtils.clearAuthCookies(res, req);
-  }
-
-  return {
-    success: true,
-    message: 'Your account has been deleted. You will no longer be able to log in.',
-  };
+  disconnectUserSessions(userId);
+  tokenUtils.clearAuthCookies(res);
+  return { success: true, message: 'Your account has been permanently closed.' };
 };
 
-const verifyUserPassword = async (userId: string, passwordInput: string) => {
-  if (!passwordInput) throw new ValidationError('Password is required.');
-  const account = await prisma.account.findFirst({
-    where: { userId, providerId: 'credential' },
+const verifyUserPassword = async (userId: string, passwordInput: unknown, db: Prisma.TransactionClient = prisma) => {
+  if (typeof passwordInput !== 'string' || !passwordInput) {
+    throw new ValidationError('Enter your current password to continue.');
+  }
+  const account = await db.account.findFirst({
+    where: { userId, accountId: userId, providerId: 'credential' },
+    select: { password: true },
   });
-  if (!account || !account.password) {
-    throw new ValidationError('No password-based credential account found for this user.');
+  if (!account?.password) {
+    throw new ValidationError('No password-based sign-in is set up for this account.');
   }
   const { verifyPassword } = await import('better-auth/crypto');
-  const isMatch = await verifyPassword({
-    hash: account.password,
-    password: passwordInput,
-  });
-  if (!isMatch) {
-    throw new ValidationError('Current password does not match.');
+  if (!await verifyPassword({ hash: account.password, password: passwordInput })) {
+    throw new UnauthorizedError('Current password does not match.');
   }
 };
 
@@ -915,183 +540,73 @@ const getTwoFactorStatus = async (userId: string) => {
     select: {
       twoFactorEnabled: true,
       emailOtpEnabled: true,
-      totpEnabled: true,
-      twoFactors: {
-        where: { verified: true },
-        select: { id: true, createdAt: true },
-      },
+      twoFactors: { where: { verified: true }, select: { needsReenrollment: true } },
     },
   });
-
   if (!user) throw new NotFoundError('User not found.');
 
-  const hasVerifiedTotp = Boolean(user.twoFactors && user.twoFactors.length > 0);
-  const totpActive = Boolean(user.totpEnabled) || hasVerifiedTotp;
-  const emailActive = Boolean(user.emailOtpEnabled);
-  const twoFactorActive = Boolean(user.twoFactorEnabled) && (emailActive || totpActive);
-
-  if (hasVerifiedTotp && !user.totpEnabled) {
-    await prisma.user.update({
-      where: { id: userId },
-      data: { totpEnabled: true },
-    }).catch(() => {});
-  }
-
+  const totpEnabled = user.twoFactors.length > 0;
+  const emailOtpEnabled = Boolean(user.emailOtpEnabled);
   return {
-    twoFactorEnabled: twoFactorActive,
-    emailOtpEnabled: emailActive,
-    totpEnabled: totpActive,
+    twoFactorEnabled: Boolean(user.twoFactorEnabled) && (emailOtpEnabled || totpEnabled),
+    emailOtpEnabled,
+    totpEnabled,
+    authenticatorNeedsReenrollment: user.twoFactors.some(({ needsReenrollment }) => needsReenrollment),
   };
 };
 
 const confirmTotp = async (userId: string) => {
-  await prisma.user.update({
-    where: { id: userId },
-    data: {
-      totpEnabled: true,
-      twoFactorEnabled: true,
-    },
+  const verified = await prisma.twoFactor.findFirst({
+    where: { userId, verified: true },
+    select: { id: true },
   });
-
-  await prisma.userPreference.upsert({
-    where: { userId },
-    create: { userId, twoFactorEnabled: true },
-    update: { twoFactorEnabled: true },
-  }).catch(() => {});
-
-  return {
-    success: true,
-    twoFactorEnabled: true,
-    totpEnabled: true,
-    message: 'Authenticator App (TOTP) successfully activated.',
-  };
+  if (!verified) throw new ValidationError('Verify a code from your authenticator app first.');
+  return { success: true, message: 'Two-factor settings updated.', ...(await getTwoFactorStatus(userId)) };
 };
 
-const enableEmailOtp = async (userId: string, passwordInput: string) => {
-  await verifyUserPassword(userId, passwordInput);
-
-  await prisma.user.update({
-    where: { id: userId },
-    data: {
-      emailOtpEnabled: true,
-      twoFactorEnabled: true,
-    },
+const updateTwoFactorMethods = async (
+  userId: string,
+  password: string,
+  action: 'enable-email' | 'disable-email' | 'disable-authenticator' | 'disable-all',
+) => {
+  await verifyUserPassword(userId, password);
+  await prisma.$transaction(async (tx) => {
+    // Lock the account while updating the two methods and their shared status.
+    await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`;
+    const user = await tx.user.findUniqueOrThrow({
+      where: { id: userId },
+      select: { emailOtpEnabled: true, emailVerified: true },
+    });
+    const removeAuthenticator = action === 'disable-authenticator' || action === 'disable-all';
+    if (removeAuthenticator) await tx.twoFactor.deleteMany({ where: { userId } });
+    const authenticator = removeAuthenticator ? null : await tx.twoFactor.findFirst({
+      where: { userId, verified: true },
+      select: { id: true },
+    });
+    if (action === 'enable-email' && !user.emailVerified) {
+      throw new ValidationError('Verify your email before enabling email codes.');
+    }
+    const emailOtpEnabled = action === 'enable-email' ||
+      (action === 'disable-authenticator' && Boolean(user.emailOtpEnabled));
+    const twoFactorEnabled = emailOtpEnabled || Boolean(authenticator);
+    await tx.user.update({
+      where: { id: userId },
+      data: { emailOtpEnabled, twoFactorEnabled, totpEnabled: Boolean(authenticator) },
+    });
+    await tx.userPreference.upsert({
+      where: { userId },
+      create: { userId, twoFactorEnabled },
+      update: { twoFactorEnabled },
+    });
   });
-
-  await prisma.userPreference.upsert({
-    where: { userId },
-    create: { userId, twoFactorEnabled: true },
-    update: { twoFactorEnabled: true },
-  }).catch(() => {});
-
-  return {
-    success: true,
-    twoFactorEnabled: true,
-    emailOtpEnabled: true,
-    message: 'Email OTP Two-Factor Authentication enabled.',
-  };
+  await revokePendingSignIns(userId);
+  return { success: true, message: 'Two-factor settings updated.', ...(await getTwoFactorStatus(userId)) };
 };
 
-const disableEmailOtp = async (userId: string, passwordInput: string) => {
-  await verifyUserPassword(userId, passwordInput);
-
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    select: { totpEnabled: true, twoFactors: { where: { verified: true } } },
-  });
-
-  const remainingTotp = Boolean(user?.totpEnabled || (user?.twoFactors && user.twoFactors.length > 0));
-
-  await prisma.user.update({
-    where: { id: userId },
-    data: {
-      emailOtpEnabled: false,
-      twoFactorEnabled: remainingTotp,
-    },
-  });
-
-  await prisma.userPreference.upsert({
-    where: { userId },
-    create: { userId, twoFactorEnabled: remainingTotp },
-    update: { twoFactorEnabled: remainingTotp },
-  }).catch(() => {});
-
-  return {
-    success: true,
-    twoFactorEnabled: remainingTotp,
-    emailOtpEnabled: false,
-    totpEnabled: remainingTotp,
-    message: 'Email OTP Two-Factor Authentication disabled.',
-  };
-};
-
-const disableTotp = async (userId: string, passwordInput: string) => {
-  await verifyUserPassword(userId, passwordInput);
-
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    select: { emailOtpEnabled: true },
-  });
-
-  const remainingEmail = Boolean(user?.emailOtpEnabled);
-
-  await prisma.twoFactor.deleteMany({
-    where: { userId },
-  });
-
-  await prisma.user.update({
-    where: { id: userId },
-    data: {
-      totpEnabled: false,
-      twoFactorEnabled: remainingEmail,
-    },
-  });
-
-  await prisma.userPreference.upsert({
-    where: { userId },
-    create: { userId, twoFactorEnabled: remainingEmail },
-    update: { twoFactorEnabled: remainingEmail },
-  }).catch(() => {});
-
-  return {
-    success: true,
-    twoFactorEnabled: remainingEmail,
-    totpEnabled: false,
-    emailOtpEnabled: remainingEmail,
-    message: 'Authenticator App (TOTP) two-factor authentication removed.',
-  };
-};
-
-const disableAllTwoFactor = async (userId: string, passwordInput: string) => {
-  await verifyUserPassword(userId, passwordInput);
-
-  await prisma.twoFactor.deleteMany({
-    where: { userId },
-  });
-
-  await prisma.user.update({
-    where: { id: userId },
-    data: {
-      emailOtpEnabled: false,
-      totpEnabled: false,
-      twoFactorEnabled: false,
-    },
-  });
-
-  await prisma.userPreference.upsert({
-    where: { userId },
-    create: { userId, twoFactorEnabled: false },
-    update: { twoFactorEnabled: false },
-  }).catch(() => {});
-
-  return {
-    success: true,
-    twoFactorEnabled: false,
-    emailOtpEnabled: false,
-    totpEnabled: false,
-    message: 'Two-factor authentication has been completely turned off.',
-  };
-};
+const enableEmailOtp = (userId: string, password: string) => updateTwoFactorMethods(userId, password, 'enable-email');
+const disableEmailOtp = (userId: string, password: string) => updateTwoFactorMethods(userId, password, 'disable-email');
+const disableTotp = (userId: string, password: string) => updateTwoFactorMethods(userId, password, 'disable-authenticator');
+const disableAllTwoFactor = (userId: string, password: string) => updateTwoFactorMethods(userId, password, 'disable-all');
 
 export const AuthService = {
   signup,
@@ -1106,6 +621,7 @@ export const AuthService = {
   getSessions,
   revokeSession,
   revokeOtherSessions,
+  getOwnedGroupsForClosure,
   deactivateAccount,
   deleteAccount,
   getTwoFactorStatus,

@@ -290,6 +290,7 @@ export const postTypeDefs = /* GraphQL */ `
     postComments(postId: ID!, first: Int, after: ID, focusCommentId: ID): PostCommentPage!
 
     trash(
+      accountId: ID
       first: Int
       after: String
     ): PostConnection!
@@ -313,9 +314,9 @@ export const postTypeDefs = /* GraphQL */ `
     updatePoll(id: ID!, input: UpdatePollInput!): Poll!
     deletePoll(id: ID!): Boolean!
     deletePost(postId: ID!): DeleteResult!
-    restorePost(postId: ID!): Post!
-    permanentDeletePost(postId: ID!): DeleteResult!
-    emptyTrash: Boolean!
+    restorePost(postId: ID!, accountId: ID): Post!
+    permanentDeletePost(postId: ID!, accountId: ID): DeleteResult!
+    emptyTrash(accountId: ID): Boolean!
     hidePost(postId: ID!): Boolean!
     unhidePost(postId: ID!): Boolean!
   }

@@ -1,8 +1,19 @@
+import { blockBetween, lockRelationshipUsers } from '../../shared/privacy/user-block.js';
+import { visibleAccount } from '../../shared/privacy/account-visibility.js';
+import { NotFoundError } from '../../shared/errors/app-error.js';
 import prisma from '../../lib/prisma.js';
+import { canViewProfileField, getContactVisibility, visibleProfileEmailWhere } from '../../shared/privacy/profile-contact.js';
 import { NotificationService } from '../notifications/notification.service.js';
 
 export function getCanonicalPair(u1: string, u2: string) {
   return u1 < u2 ? { userLowId: u1, userHighId: u2 } : { userLowId: u2, userHighId: u1 };
+}
+
+function followsBetween(firstId: string, secondId: string) {
+  return { OR: [
+    { followerId: firstId, followingId: secondId },
+    { followerId: secondId, followingId: firstId },
+  ] };
 }
 
 export class FriendsService {
@@ -23,9 +34,10 @@ export class FriendsService {
     // 2. Match by username or email
     const user = await prisma.user.findFirst({
       where: {
+        ...visibleAccount,
         OR: [
           { profile: { username: { equals: clean, mode: 'insensitive' } } },
-          { email: { equals: clean, mode: 'insensitive' } },
+          { AND: [{ email: { equals: clean, mode: 'insensitive' } }, visibleProfileEmailWhere(currentUserId)] },
           { email: { startsWith: `${clean}@`, mode: 'insensitive' } },
         ],
       },
@@ -42,6 +54,8 @@ export class FriendsService {
     const friendships = await prisma.friendship.findMany({
       where: {
         OR: [{ userLowId: userId }, { userHighId: userId }],
+        userLow: visibleAccount,
+        userHigh: visibleAccount,
       },
       select: {
         userLowId: true,
@@ -118,7 +132,7 @@ export class FriendsService {
     let sample: any[] = [];
     if (mutualIds.length > 0) {
       sample = await prisma.user.findMany({
-        where: { id: { in: mutualIds.slice(0, 3) } },
+        where: { id: { in: mutualIds.slice(0, 3) }, ...visibleAccount },
         select: {
           id: true,
           name: true,
@@ -141,6 +155,8 @@ export class FriendsService {
     const friendships = await prisma.friendship.findMany({
       where: {
         OR: [{ userLowId: resolvedUserId }, { userHighId: resolvedUserId }],
+        userLow: visibleAccount,
+        userHigh: visibleAccount,
       },
       include: {
         userLow: {
@@ -152,6 +168,8 @@ export class FriendsService {
             profile: {
               select: {
                 username: true,
+                emailVisibility: true,
+                contactVisibility: true,
                 city: true,
                 work: true,
                 bio: true,
@@ -168,6 +186,8 @@ export class FriendsService {
             profile: {
               select: {
                 username: true,
+                emailVisibility: true,
+                contactVisibility: true,
                 city: true,
                 work: true,
                 bio: true,
@@ -181,8 +201,9 @@ export class FriendsService {
 
     const viewerId = currentUserId || resolvedUserId;
     let viewerMutualCounts: Map<string, number> | null = null;
+    let viewerFriends: Set<string> | undefined;
     if (viewerId !== resolvedUserId) {
-      const viewerFriends = await this.getFriendIdsForUser(viewerId);
+      viewerFriends = await this.getFriendIdsForUser(viewerId);
       viewerMutualCounts = await this.getMutualCountsMap(viewerFriends, viewerId);
     }
 
@@ -192,10 +213,12 @@ export class FriendsService {
 
       const mutualCount = viewerMutualCounts ? viewerMutualCounts.get(target.id) || 0 : 0;
 
+      const isFriend = Boolean(currentUserId && (currentUserId === resolvedUserId || viewerFriends?.has(target.id)));
+      const canSeeEmail = canViewProfileField(getContactVisibility(target.profile).emailVisibility, currentUserId === target.id, isFriend);
       return {
         id: target.id,
         name: target.name,
-        email: target.email || '',
+        email: canSeeEmail ? target.email : '',
         username: target.profile?.username || target.email?.split('@')[0] || '',
         image: target.image || null,
         city: target.profile?.city || null,
@@ -229,6 +252,7 @@ export class FriendsService {
         where: {
           receiverId: userId,
           status: 'PENDING',
+          sender: visibleAccount,
         },
         include: {
           sender: {
@@ -499,75 +523,55 @@ export class FriendsService {
     }
 
     // Check blocks
-    const blocked = await prisma.userBlock.findFirst({
-      where: {
-        OR: [
-          { blockerId: senderId, blockedId: receiverId },
-          { blockerId: receiverId, blockedId: senderId },
-        ],
-      },
+    const receiver = await prisma.user.findFirst({
+      where: { id: receiverId, ...visibleAccount, isBanned: false },
+      select: { id: true },
     });
-    if (blocked) {
-      throw new Error('Unable to send friend request to this user');
-    }
+    if (!receiver) throw new NotFoundError('This profile is unavailable.');
 
-    const { userLowId, userHighId } = getCanonicalPair(senderId, receiverId);
+    const pair = getCanonicalPair(senderId, receiverId);
+    const result = await prisma.$transaction(async (tx) => {
+      await lockRelationshipUsers(tx, senderId, receiverId);
+      if (await tx.userBlock.findFirst({ where: blockBetween(senderId, receiverId), select: { blockerId: true } })) {
+        throw new Error('Unable to send friend request to this user');
+      }
 
-    // Check if already friends
-    const existingFriendship = await prisma.friendship.findUnique({
-      where: { userLowId_userHighId: { userLowId, userHighId } },
-    });
-    if (existingFriendship) {
-      return { success: true, status: 'FRIENDS', message: 'You are already friends' };
-    }
+      if (await tx.friendship.findUnique({ where: { userLowId_userHighId: pair } })) {
+        return { status: 'FRIENDS', message: 'You are already friends' } as const;
+      }
 
-    // Check if reverse request exists
-    const reverseRequest = await prisma.friendshipRequest.findUnique({
-      where: { senderId_receiverId: { senderId: receiverId, receiverId: senderId } },
-    });
-
-    if (reverseRequest && reverseRequest.status === 'PENDING') {
-      // Crossed request -> Auto-accept!
-      await prisma.$transaction([
-        prisma.friendshipRequest.update({
-          where: { id: reverseRequest.id },
+      const reverseRequest = await tx.friendshipRequest.findUnique({
+        where: { senderId_receiverId: { senderId: receiverId, receiverId: senderId } },
+      });
+      if (reverseRequest?.status === 'PENDING') {
+        const { count } = await tx.friendshipRequest.updateMany({
+          where: { id: reverseRequest.id, status: 'PENDING' },
           data: { status: 'ACCEPTED' },
-        }),
-        prisma.friendship.upsert({
-          where: { userLowId_userHighId: { userLowId, userHighId } },
-          update: {},
-          create: { userLowId, userHighId },
-        }),
-      ]);
+        });
+        if (count) {
+          await tx.friendship.upsert({ where: { userLowId_userHighId: pair }, update: {}, create: pair });
+          return { status: 'FRIENDS', accepted: true, message: 'Mutual request detected, you are now friends!' } as const;
+        }
+      }
 
+      const request = await tx.friendshipRequest.upsert({
+        where: { senderId_receiverId: { senderId, receiverId } },
+        update: { status: 'PENDING' },
+        create: { senderId, receiverId, status: 'PENDING' },
+      });
+      return { status: 'REQUEST_SENT', requestId: request.id, message: 'Friend request sent' } as const;
+    });
+
+    if ('accepted' in result) {
       await Promise.all([
         NotificationService.resolveFriendRequestNotification(senderId, receiverId, 'ACCEPTED'),
         NotificationService.notifyFriendAccepted(senderId, receiverId),
       ]).catch(() => {});
-
-      return {
-        success: true,
-        status: 'FRIENDS',
-        message: 'Mutual request detected, you are now friends!',
-      };
+    } else if (result.status === 'REQUEST_SENT') {
+      await NotificationService.notifyFriendRequest(senderId, receiverId, result.requestId).catch(() => {});
     }
 
-    // Upsert outgoing request
-    const requestRecord = await prisma.friendshipRequest.upsert({
-      where: { senderId_receiverId: { senderId, receiverId } },
-      update: { status: 'PENDING' },
-      create: { senderId, receiverId, status: 'PENDING' },
-    });
-
-    await NotificationService.notifyFriendRequest(senderId, receiverId, requestRecord.id).catch(
-      () => {}
-    );
-
-    return {
-      success: true,
-      status: 'REQUEST_SENT',
-      message: 'Friend request sent',
-    };
+    return { success: true, status: result.status, message: result.message };
   }
 
   /**
@@ -588,17 +592,23 @@ export class FriendsService {
 
     const { userLowId, userHighId } = getCanonicalPair(request.senderId, currentUserId);
 
-    await prisma.$transaction([
-      prisma.friendshipRequest.update({
-        where: { id: request.id },
+    await prisma.$transaction(async (tx) => {
+      await lockRelationshipUsers(tx, currentUserId, request.senderId);
+      if (await tx.userBlock.findFirst({
+        where: blockBetween(currentUserId, request.senderId), select: { blockerId: true },
+      })) throw new Error('Pending friend request not found');
+
+      const { count } = await tx.friendshipRequest.updateMany({
+        where: { id: request.id, status: 'PENDING' },
         data: { status: 'ACCEPTED' },
-      }),
-      prisma.friendship.upsert({
+      });
+      if (!count) throw new Error('Pending friend request not found');
+      await tx.friendship.upsert({
         where: { userLowId_userHighId: { userLowId, userHighId } },
         update: {},
         create: { userLowId, userHighId },
-      }),
-    ]);
+      });
+    });
 
     await Promise.all([
       NotificationService.resolveFriendRequestNotification(
@@ -706,24 +716,20 @@ export class FriendsService {
 
     const { userLowId, userHighId } = getCanonicalPair(blockerId, blockedId);
 
-    await prisma.$transaction([
-      prisma.userBlock.upsert({
+    await prisma.$transaction(async (tx) => {
+      await lockRelationshipUsers(tx, blockerId, blockedId);
+      await tx.userBlock.upsert({
         where: { blockerId_blockedId: { blockerId, blockedId } },
         update: {},
         create: { blockerId, blockedId },
-      }),
-      prisma.friendship.deleteMany({
-        where: { userLowId, userHighId },
-      }),
-      prisma.friendshipRequest.deleteMany({
-        where: {
-          OR: [
-            { senderId: blockerId, receiverId: blockedId },
-            { senderId: blockedId, receiverId: blockerId },
-          ],
-        },
-      }),
-    ]);
+      });
+      await tx.friendship.deleteMany({ where: { userLowId, userHighId } });
+      await tx.friendshipRequest.deleteMany({ where: { OR: [
+        { senderId: blockerId, receiverId: blockedId },
+        { senderId: blockedId, receiverId: blockerId },
+      ] } });
+      await tx.follow.deleteMany({ where: followsBetween(blockerId, blockedId) });
+    });
 
     return { success: true, message: 'User blocked' };
   }
@@ -732,8 +738,11 @@ export class FriendsService {
    * Unblock a user.
    */
   static async unblockUser(blockerId: string, blockedId: string) {
-    await prisma.userBlock.deleteMany({
-      where: { blockerId, blockedId },
+    await prisma.$transaction(async (tx) => {
+      await lockRelationshipUsers(tx, blockerId, blockedId);
+      const { count } = await tx.userBlock.deleteMany({ where: { blockerId, blockedId } });
+      // Older blocks could leave follows behind.
+      if (count) await tx.follow.deleteMany({ where: followsBetween(blockerId, blockedId) });
     });
 
     return { success: true, message: 'User unblocked' };

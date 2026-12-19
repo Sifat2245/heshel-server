@@ -1,4 +1,6 @@
+import { visibleAccount, visiblePostAuthor } from '../../shared/privacy/account-visibility.js';
 import prisma from '../../lib/prisma.js';
+import { canViewProfileField, getContactVisibility, visibleProfileEmailWhere } from '../../shared/privacy/profile-contact.js';
 import { FriendsService } from '../friends/friends.service.js';
 import { groupPostAccess } from '../posts/post-visibility.js';
 import { PostService } from '../posts/post.service.js';
@@ -35,7 +37,7 @@ export class SearchService {
     const [users, groups] = await Promise.all([
       userIdsToFetch.length > 0
         ? prisma.user.findMany({
-            where: { id: { in: userIdsToFetch } },
+            where: { id: { in: userIdsToFetch }, ...visibleAccount },
             select: {
               id: true,
               name: true,
@@ -68,7 +70,11 @@ export class SearchService {
     const userMap = new Map<string, any>(users.map((u: any) => [u.id, u] as [string, any]));
     const groupMap = new Map<string, any>(groups.map((g: any) => [g.id, g] as [string, any]));
 
-    return items.filter((item) => item.targetType !== 'GROUP' || (item.targetId && groupMap.has(item.targetId))).map((item) => {
+    return items.filter((item) => {
+      if (item.targetType === 'USER') return Boolean(item.targetId && userMap.has(item.targetId));
+      if (item.targetType === 'GROUP') return Boolean(item.targetId && groupMap.has(item.targetId));
+      return true;
+    }).map((item) => {
       let resolvedUser = null;
       let resolvedGroup = null;
 
@@ -206,9 +212,14 @@ export class SearchService {
     const [matchingUsers, matchingGroups, friendIdsSet] = await Promise.all([
       prisma.user.findMany({
         where: {
+          ...visibleAccount,
+          ...(currentUserId ? {
+            blocksIssued: { none: { blockedId: currentUserId } },
+            blocksReceived: { none: { blockerId: currentUserId } },
+          } : {}),
           OR: [
             { name: { contains: q, mode: 'insensitive' } },
-            { email: { contains: q, mode: 'insensitive' } },
+            { AND: [{ email: { contains: q, mode: 'insensitive' } }, visibleProfileEmailWhere(currentUserId)] },
             { profile: { username: { contains: q, mode: 'insensitive' } } },
           ],
         },
@@ -222,6 +233,8 @@ export class SearchService {
           profile: {
             select: {
               username: true,
+              emailVisibility: true,
+              contactVisibility: true,
               bio: true,
               city: true,
               work: true,
@@ -274,7 +287,7 @@ export class SearchService {
       return {
         id: u.id,
         name: u.name,
-        email: u.email,
+        email: canViewProfileField(getContactVisibility(u.profile).emailVisibility, isMe, isFriend) ? u.email : null,
         image: u.image,
         role: u.role,
         username: u.profile?.username || null,
@@ -343,11 +356,12 @@ export class SearchService {
       await Promise.all([
         prisma.user.findMany({
           where: {
+            ...visibleAccount,
             AND: [
               {
                 OR: [
                   { name: { contains: q, mode: 'insensitive' } },
-                  { email: { contains: q, mode: 'insensitive' } },
+                  { AND: [{ email: { contains: q, mode: 'insensitive' } }, visibleProfileEmailWhere(currentUserId)] },
                   { profile: { username: { contains: q, mode: 'insensitive' } } },
                   { profile: { bio: { contains: q, mode: 'insensitive' } } },
                   { profile: { city: { contains: q, mode: 'insensitive' } } },
@@ -366,6 +380,8 @@ export class SearchService {
             profile: {
               select: {
                 username: true,
+                emailVisibility: true,
+                contactVisibility: true,
                 bio: true,
                 city: true,
                 work: true,
@@ -433,7 +449,7 @@ export class SearchService {
       return {
         id: u.id,
         name: u.name,
-        email: u.email,
+        email: canViewProfileField(getContactVisibility(u.profile).emailVisibility, isMe, isFriend) ? u.email : null,
         image: u.image,
         role: u.role,
         username: u.profile?.username || null,
@@ -464,6 +480,7 @@ export class SearchService {
     const postWhere: any = {
       deletedAt: null,
       status: 'PUBLISHED',
+      ...visiblePostAuthor,
       AND: [
         {
           OR: [
@@ -589,7 +606,6 @@ export class SearchService {
           select: {
             id: true,
             name: true,
-            email: true,
             image: true,
             role: true,
             bio: true,

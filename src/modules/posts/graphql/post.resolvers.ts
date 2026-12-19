@@ -1,7 +1,12 @@
+import { GraphQLError } from 'graphql';
+import { requireViewerAccount } from '../../../graphql/viewer-account.js';
+import { visibleAccount, visiblePostAuthor } from '../../../shared/privacy/account-visibility.js';
 import { createHmac } from 'node:crypto';
 import { NotificationService } from '../../notifications/notification.service.js';
 import type { GraphQLContext } from '../../../graphql/graphql.types.js';
-import { groupPostAccess, visiblePosts } from '../post-visibility.js';
+import { unblockedUser } from '../../../shared/privacy/user-block.js';
+import { getTrashPage } from '../post-trash.service.js';
+import { groupPostAccess, visibleCommentThread, visiblePosts } from '../post-visibility.js';
 import { env } from '../../../config/env.js';
 import { NotFoundError } from '../../../shared/errors/app-error.js';
 import { PostService, type CommentMediaReference, type PostEditContent } from '../post.service.js';
@@ -44,10 +49,7 @@ const postPeople = async (ids: string[] | undefined, context: GraphQLContext) =>
       status: 'ACTIVE',
       isBanned: false,
       deletedAt: null,
-      ...(viewerId ? {
-        blocksIssued: { none: { blockedId: viewerId } },
-        blocksReceived: { none: { blockerId: viewerId } },
-      } : {}),
+      ...unblockedUser(viewerId),
     },
     select: { id: true, name: true, image: true, profile: { select: { username: true } } },
   });
@@ -64,11 +66,12 @@ const getCommentPage = async (postId: string, args: CommentPageArgs, context: Gr
     _count: { select: { likes: true } },
     likes: viewerId ? { where: { userId: viewerId }, select: { id: true } } : false as const,
   };
+  const user = unblockedUser(viewerId);
   const include = {
     ...commentDetails,
-    replies: { where: { postId }, orderBy: [{ createdAt: 'asc' as const }, { id: 'asc' as const }], include: commentDetails },
+    replies: { where: { postId, user }, orderBy: [{ createdAt: 'asc' as const }, { id: 'asc' as const }], include: commentDetails },
   };
-  const where = { postId, parentId: null, post: visiblePosts(viewerId, true) };
+  const where = { postId, parentId: null, user, post: visiblePosts(viewerId, true) };
   let cursor: { id: string; createdAt: Date } | undefined;
   if (args.after) {
     try {
@@ -101,7 +104,7 @@ const getCommentPage = async (postId: string, args: CommentPageArgs, context: Gr
     comment.id === focusId || comment.replies.some((reply) => reply.id === focusId));
   const focusedThread = focusId && !alreadyLoaded
     ? await context.prisma.comment.findFirst({
-      where: { ...where, OR: [{ id: focusId }, { replies: { some: { id: focusId, postId } } }] },
+      where: { ...where, OR: [{ id: focusId }, { replies: { some: { id: focusId, postId, user } } }] },
       include,
     })
     : null;
@@ -157,6 +160,7 @@ export const postResolvers = {
       const where: any = {
         status: 'PUBLISHED',
         deletedAt: null,
+        ...visiblePostAuthor,
       };
 
       if (type && ['CASUAL', 'RECIPE', 'REPOST', 'POLL'].includes(type.toUpperCase())) {
@@ -635,106 +639,9 @@ export const postResolvers = {
 
     trash: async (
       _parent: unknown,
-      args: { first?: number; after?: string },
+      args: { accountId?: string; first?: number; after?: string },
       context: GraphQLContext
-    ) => {
-      if (!context.currentUser) {
-        throw new Error('Authentication required.');
-      }
-      const userId = context.currentUser.id;
-      const { first = 10, after } = args;
-      const limit = Math.min(Math.max(1, first || 10), 50);
-      const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-
-      // Auto-purge past 30 days
-      await context.prisma.post.deleteMany({
-        where: {
-          authorId: userId,
-          deletedAt: {
-            lt: thirtyDaysAgo,
-          },
-        },
-      });
-
-      let cursorObj: { id: string } | undefined = undefined;
-      if (after) {
-        const decodedId = fromBase64(after);
-        if (decodedId) {
-          cursorObj = { id: decodedId };
-        }
-      }
-
-      const trashedPosts = await context.prisma.post.findMany({
-        where: {
-          authorId: userId,
-          deletedAt: {
-            gte: thirtyDaysAgo,
-          },
-        },
-        take: limit + 1,
-        ...(cursorObj ? { cursor: cursorObj, skip: 1 } : {}),
-        orderBy: {
-          deletedAt: 'desc',
-        },
-        include: {
-          author: {
-            select: {
-              id: true,
-              name: true,
-              image: true,
-            },
-          },
-          _count: {
-            select: {
-              likes: true,
-              comments: true,
-              reposts: true,
-            },
-          },
-        },
-      });
-
-      const hasNextPage = trashedPosts.length > limit;
-      const nodes = hasNextPage ? trashedPosts.slice(0, limit) : trashedPosts;
-
-      const edges = nodes.map((p: any) => {
-        const deletedTime = p.deletedAt ? new Date(p.deletedAt).getTime() : Date.now();
-        const elapsedDays = Math.floor((Date.now() - deletedTime) / (24 * 60 * 60 * 1000));
-        const daysRemaining = Math.max(0, 30 - elapsedDays);
-
-        return {
-          cursor: toBase64(p.id),
-          node: {
-            ...p,
-            daysRemaining,
-            likeCount: p._count?.likes ?? 0,
-            commentCount: p._count?.comments ?? 0,
-            repostCount: p._count?.reposts ?? 0,
-            hasLiked: false,
-          },
-        };
-      });
-
-      const totalCount = await context.prisma.post.count({
-        where: {
-          authorId: userId,
-          deletedAt: {
-            gte: thirtyDaysAgo,
-          },
-        },
-      });
-
-      return {
-        edges,
-        pageInfo: {
-          hasNextPage,
-          hasPreviousPage: Boolean(after),
-          startCursor: edges[0]?.cursor || null,
-          endCursor: edges[edges.length - 1]?.cursor || null,
-        },
-        totalCount,
-      };
-    },
+    ) => getTrashPage(context.prisma, requireViewerAccount(context, args.accountId).id, args),
   },
 
   Mutation: {
@@ -877,7 +784,7 @@ export const postResolvers = {
         throw new Error('Authentication required.');
       }
       const comment = await context.prisma.comment.findFirst({
-        where: { id: args.id, post: visiblePosts(context.currentUser.id) },
+        where: { id: args.id, post: visiblePosts(context.currentUser.id), ...visibleCommentThread(context.currentUser.id) },
       });
       if (!comment) throw new Error('Comment not found.');
       if (comment.userId !== context.currentUser.id) {
@@ -896,6 +803,7 @@ export const postResolvers = {
         include: {
           user: { select: { id: true, name: true, image: true, role: true } },
           replies: {
+            where: { user: unblockedUser(context.currentUser.id) },
             include: {
               user: { select: { id: true, name: true, image: true, role: true } },
             },
@@ -1028,36 +936,39 @@ export const postResolvers = {
 
     restorePost: async (
       _parent: unknown,
-      args: { postId: string },
+      args: { postId: string; accountId?: string },
       context: GraphQLContext
     ) => {
-      if (!context.currentUser) {
-        throw new Error('Authentication required.');
+      const user = requireViewerAccount(context, args.accountId);
+      try {
+        return await PostService.restorePost(user.id, args.postId);
+      } catch (error) {
+        if (error instanceof NotFoundError) {
+          throw new GraphQLError(error.message, { extensions: { code: 'NOT_FOUND' } });
+        }
+        throw error;
       }
-      return await PostService.restorePost(context.currentUser.id, args.postId);
     },
 
     permanentDeletePost: async (
       _parent: unknown,
-      args: { postId: string },
+      args: { postId: string; accountId?: string },
       context: GraphQLContext
     ) => {
-      if (!context.currentUser) {
-        throw new Error('Authentication required.');
+      const user = requireViewerAccount(context, args.accountId);
+      try {
+        await PostService.permanentDeletePost(user.id, user.role, args.postId);
+      } catch (error) {
+        if (error instanceof NotFoundError) {
+          throw new GraphQLError(error.message, { extensions: { code: 'NOT_FOUND' } });
+        }
+        throw error;
       }
-      await PostService.permanentDeletePost(
-        context.currentUser.id,
-        context.currentUser.role,
-        args.postId
-      );
       return { success: true, id: args.postId };
     },
 
-    emptyTrash: async (_parent: unknown, _args: unknown, context: GraphQLContext) => {
-      if (!context.currentUser) {
-        throw new Error('Authentication required.');
-      }
-      await PostService.emptyTrash(context.currentUser.id);
+    emptyTrash: async (_parent: unknown, args: { accountId?: string }, context: GraphQLContext) => {
+      await PostService.emptyTrash(requireViewerAccount(context, args.accountId).id);
       return true;
     },
 
@@ -1218,12 +1129,9 @@ export const postResolvers = {
     commentPage: (post: { id: string }, args: CommentPageArgs, context: GraphQLContext) =>
       getCommentPage(post.id, args, context),
     comments: async (post: any, _args: unknown, context: GraphQLContext) => {
-      if (post.comments && Array.isArray(post.comments)) {
-        return post.comments;
-      }
       const currentUserId = context.currentUser?.id;
       return await context.prisma.comment.findMany({
-        where: { postId: post.id, parentId: null },
+        where: { postId: post.id, parentId: null, user: unblockedUser(currentUserId), post: visiblePosts(currentUserId, true) },
         orderBy: { createdAt: 'desc' },
         include: {
           user: {
@@ -1236,6 +1144,7 @@ export const postResolvers = {
             ? { where: { userId: currentUserId }, select: { id: true } }
             : false,
           replies: {
+            where: { user: unblockedUser(currentUserId) },
             include: {
               user: { select: { id: true, name: true, image: true, role: true } },
               _count: { select: { likes: true } },
@@ -1350,7 +1259,7 @@ export const postResolvers = {
       const ids = Array.isArray(c.mentionedUserIds) ? c.mentionedUserIds.filter(Boolean) : [];
       if (ids.length === 0) return [];
       return await context.prisma.user.findMany({
-        where: { id: { in: ids }, deletedAt: null, isBanned: false },
+        where: { id: { in: ids }, ...visibleAccount, ...unblockedUser(context.currentUser?.id) },
         select: { id: true, name: true, image: true, role: true },
       });
     },
@@ -1371,7 +1280,7 @@ export const postResolvers = {
       const ids = Array.isArray(c.mentionedUserIds) ? c.mentionedUserIds.filter(Boolean) : [];
       if (ids.length === 0) return [];
       return await context.prisma.user.findMany({
-        where: { id: { in: ids }, deletedAt: null, isBanned: false },
+        where: { id: { in: ids }, ...visibleAccount, ...unblockedUser(context.currentUser?.id) },
         select: { id: true, name: true, image: true, role: true },
       });
     },

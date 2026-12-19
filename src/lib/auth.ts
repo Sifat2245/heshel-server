@@ -1,43 +1,54 @@
 import { betterAuth } from 'better-auth';
 import { prismaAdapter } from 'better-auth/adapters/prisma';
+import { APIError } from 'better-auth/api';
 import { emailOTP, bearer, twoFactor } from 'better-auth/plugins';
 import { passkey } from '@better-auth/passkey';
 import prisma from './prisma.js';
 import { env } from '../config/env.js';
 import { allowedOrigins } from '../config/cors.js';
 import EmailService from '../shared/services/email.service.js';
+import { accountSecurity, maximumPasswordLength, minimumPasswordLength, revokePendingSignIns } from './auth-security.js';
 
-const resolveRpId = () => {
-  if (env.NODE_ENV !== 'production') return 'localhost';
-  try {
-    return new URL(env.CLIENT_URL).hostname;
-  } catch {
-    return 'localhost';
-  }
-};
-
-const authOrigins = Array.from(
-  new Set([
-    ...allowedOrigins,
-    ...(env.BETTER_AUTH_URL ? [env.BETTER_AUTH_URL.replace(/\/+$/, '')] : []),
-  ])
-);
+const authOrigins = Array.from(new Set([...allowedOrigins, env.BETTER_AUTH_URL.replace(/\/+$/, '')]));
 
 export const auth = betterAuth({
   database: prismaAdapter(prisma, {
     provider: 'postgresql',
+    transaction: true,
   }),
   secret: env.BETTER_AUTH_SECRET,
   baseURL: env.BETTER_AUTH_URL,
   trustedOrigins: authOrigins,
+  disabledPaths: ['/sign-in/email-otp', '/two-factor/disable'],
   emailAndPassword: {
     enabled: true,
-    autoSignIn: false, // Require email OTP verification before activating full session
+    autoSignIn: false,
     requireEmailVerification: true,
+    minPasswordLength: minimumPasswordLength,
+    maxPasswordLength: maximumPasswordLength,
+    revokeSessionsOnPasswordReset: true,
+    async onPasswordReset({ user }) {
+      await revokePendingSignIns(user.id);
+      const { disconnectUserSessions } = await import('../realtime/socket.js');
+      disconnectUserSessions(user.id);
+    },
   },
   session: {
-    expiresIn: 60 * 60 * 24 * 365, // 1 year (within 400 days cookie spec) - persistent until user logs out
-    updateAge: 60 * 60 * 24 * 30, // 30 days
+    expiresIn: 60 * 60 * 24 * 30,
+    updateAge: 60 * 60 * 24,
+  },
+  databaseHooks: {
+    session: {
+      create: {
+        async before(session) {
+          const user = await prisma.user.findUnique({
+            where: { id: session.userId },
+            select: { emailVerified: true, isBanned: true, status: true },
+          });
+          if (!user?.emailVerified || user.isBanned || user.status === 'DELETED') return false;
+        },
+      },
+    },
   },
   advanced: {
     useSecureCookies: env.NODE_ENV === 'production',
@@ -51,79 +62,38 @@ export const auth = betterAuth({
     bearer(),
     passkey({
       rpName: 'Heshel',
-      rpID: resolveRpId(),
+      rpID: new URL(env.CLIENT_URL).hostname,
       origin: authOrigins,
     }),
     twoFactor({
       issuer: 'Heshel',
       otpOptions: {
+        period: 10,
+        storeOTP: 'hashed',
         async sendOTP({ user, otp }) {
-          await EmailService.sendTwoFactorOtpEmail(user.email, otp);
+          if (!await EmailService.sendTwoFactorOtpEmail(user.email, otp)) {
+            throw new APIError('SERVICE_UNAVAILABLE', { message: 'Could not send a code. Try again shortly.' });
+          }
         },
       },
     }),
     emailOTP({
-      expiresIn: 600, // 10 minutes (600 seconds)
+      expiresIn: 600,
       sendVerificationOnSignUp: true,
-      generateOTP: () => Math.floor(100000 + Math.random() * 900000).toString(), // 6-digit numeric OTP
+      storeOTP: 'hashed',
       async sendVerificationOTP({ email, otp, type }) {
         await EmailService.sendOtpEmail({ email, otp, type });
       },
     }),
-    {
-      id: 'token-logout-cleanup',
-      hooks: {
-        after: [
-          {
-            matcher(context: any) {
-              return context.path?.startsWith('/sign-out');
-            },
-            handler: async (c: any) => {
-              const isProd = env.NODE_ENV === 'production';
-              const clearCookie = (name: string) => {
-                const cookieStr = `${name}=; Path=/; Max-Age=0; HttpOnly; SameSite=${isProd ? 'None; Secure' : 'Lax'}`;
-                if (typeof c.setCookie === 'function') {
-                  try {
-                    c.setCookie(name, '', { path: '/', maxAge: 0, httpOnly: true, secure: isProd });
-                  } catch {}
-                } else if (c.responseHeaders?.append) {
-                  c.responseHeaders.append('Set-Cookie', cookieStr);
-                }
-              };
-              clearCookie('accessToken');
-              clearCookie('refreshToken');
-              clearCookie('betterAuthSession');
-              clearCookie('heshel.session_token');
-            },
-          },
-        ],
-      },
-    },
+    accountSecurity,
   ],
   user: {
     additionalFields: {
-      role: {
-        type: 'string',
-        defaultValue: 'USER',
-        input: false,
-      },
-      phone: {
-        type: 'string',
-        required: false,
-      },
-      bio: {
-        type: 'string',
-        required: false,
-      },
-      coverImage: {
-        type: 'string',
-        required: false,
-      },
-      isBanned: {
-        type: 'boolean',
-        defaultValue: false,
-        input: false,
-      },
+      role: { type: 'string', defaultValue: 'USER', input: false },
+      phone: { type: 'string', required: false },
+      bio: { type: 'string', required: false },
+      coverImage: { type: 'string', required: false },
+      isBanned: { type: 'boolean', defaultValue: false, input: false },
     },
   },
 });

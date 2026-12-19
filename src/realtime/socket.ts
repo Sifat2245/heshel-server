@@ -42,7 +42,7 @@ export function initSocketServer(httpServer: HttpServer): SocketIOServer {
     },
   });
 
-  // Authenticate every handshake using Better Auth session / JWT + account status check
+  // Authenticate every handshake using Better Auth session and account status check
   io.use(async (socket: AuthenticatedSocket, next) => {
     try {
       const handshakeToken =
@@ -59,6 +59,7 @@ export function initSocketServer(httpServer: HttpServer): SocketIOServer {
       }
 
       socket.user = user;
+      socket.data.authSessionId = (socket.request as typeof socket.request & { session?: { id: string } }).session?.id;
       return next();
     } catch {
       return next(new Error('Failed to authenticate socket connection.'));
@@ -71,6 +72,8 @@ export function initSocketServer(httpServer: HttpServer): SocketIOServer {
       socket.disconnect(true);
       return;
     }
+
+    if (socket.data.authSessionId) socket.join(`session:${socket.data.authSessionId}`);
 
     // Join personal user channel for real-time notifications & direct updates
     socket.join(`user:${user.id}`);
@@ -201,3 +204,11 @@ export function getOnlineUserIds(): string[] {
   return Array.from(onlineSocketsByUser.keys());
 }
 
+
+export function disconnectAuthSessions(ids: string[]) {
+  for (const id of ids) ioInstance?.in(`session:${id}`).disconnectSockets(true);
+}
+
+export function disconnectUserSessions(userId: string) {
+  ioInstance?.in(`user:${userId}`).disconnectSockets(true);
+}

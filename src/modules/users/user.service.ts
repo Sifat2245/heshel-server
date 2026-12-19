@@ -1,9 +1,14 @@
+import { blockBetween, lockRelationshipUsers } from '../../shared/privacy/user-block.js';
+import { visibleAccount } from '../../shared/privacy/account-visibility.js';
+import { Prisma } from '../../generated/prisma/client.js';
 import prisma from '../../lib/prisma.js';
+import { getCanonicalPair } from '../friends/friends.service.js';
+import { canViewProfileField, getContactVisibility, visibleProfileEmailWhere, type ProfileVisibility } from '../../shared/privacy/profile-contact.js';
 import { NotFoundError, UnauthorizedError, ValidationError } from '../../shared/errors/app-error.js';
 
 export interface UpdateProfileInput {
   name?: string;
-  username?: string;
+  username?: string | null;
   bio?: string;
   city?: string;
   work?: string;
@@ -18,8 +23,10 @@ export interface UpdateProfileInput {
   interests?: string;
   website?: string;
   socialLinks?: string;
-  contactVisibility?: 'PUBLIC' | 'FRIENDS' | 'PRIVATE';
-  birthdayVisibility?: 'PUBLIC' | 'FRIENDS' | 'PRIVATE';
+  contactVisibility?: ProfileVisibility;
+  emailVisibility?: ProfileVisibility;
+  phoneVisibility?: ProfileVisibility;
+  birthdayVisibility?: ProfileVisibility;
   image?: string;
   coverImage?: string;
 }
@@ -54,12 +61,15 @@ const getUserProfile = async (targetUserIdOrSlug: string, currentUserId?: string
 
   const user = await prisma.user.findFirst({
     where: {
-      OR: [
-        { id: resolvedTargetId },
-        { profile: { username: cleanHandle } },
-        { email: cleanHandle },
-        { email: { startsWith: `${cleanHandle}@` } },
-      ],
+      ...visibleAccount,
+      ...(resolvedTargetId === currentUserId ? { id: currentUserId } : {
+        OR: [
+          { id: resolvedTargetId },
+          { profile: { username: cleanHandle } },
+          { AND: [{ email: cleanHandle }, visibleProfileEmailWhere(currentUserId)] },
+          { email: { startsWith: `${cleanHandle}@` } },
+        ],
+      }),
     },
     include: {
       profile: true,
@@ -97,63 +107,67 @@ const getUserProfile = async (targetUserIdOrSlug: string, currentUserId?: string
     }
   }
 
+  const isMe = currentUserId === user.id;
+  const visibility = getContactVisibility(profile);
+  const birthdayVis = profile?.birthdayVisibility ?? 'FRIENDS';
   let isFollowing = false;
-  if (currentUserId && currentUserId !== user.id) {
-    // Check if either user has blocked the other
-    const isBlocked = await prisma.userBlock.findFirst({
-      where: {
-        OR: [
-          { blockerId: currentUserId, blockedId: user.id },
-          { blockerId: user.id, blockedId: currentUserId },
-        ],
-      },
-    });
-    if (isBlocked) {
-      throw new NotFoundError("This content isn't available right now");
-    }
+  let isFriend = false;
 
-    const follow = await prisma.follow.findUnique({
-      where: {
-        followerId_followingId: {
-          followerId: currentUserId,
-          followingId: user.id,
+  if (currentUserId && !isMe) {
+    const viewerNeedsFriendship = [visibility.emailVisibility, visibility.phoneVisibility, birthdayVis].includes('FRIENDS');
+    const [block, follow, friendship] = await Promise.all([
+      prisma.userBlock.findFirst({
+        where: {
+          OR: [
+            { blockerId: currentUserId, blockedId: user.id },
+            { blockerId: user.id, blockedId: currentUserId },
+          ],
         },
-      },
-    });
+        select: { id: true },
+      }),
+      prisma.follow.findUnique({
+        where: { followerId_followingId: { followerId: currentUserId, followingId: user.id } },
+        select: { followerId: true },
+      }),
+      viewerNeedsFriendship
+        ? prisma.friendship.findUnique({
+            where: { userLowId_userHighId: getCanonicalPair(currentUserId, user.id) },
+            select: { id: true },
+          })
+        : null,
+    ]);
+    if (block) throw new NotFoundError("This content isn't available right now");
     isFollowing = Boolean(follow);
+    isFriend = Boolean(friendship);
   }
 
-  const isMe = currentUserId ? currentUserId === user.id : false;
-  const contactVis = profile?.contactVisibility || 'PUBLIC';
-  const birthdayVis = profile?.birthdayVisibility || 'FRIENDS';
-
-  // Field privacy policies per Phase 2 specifications
-  const canSeeContact = isMe || contactVis === 'PUBLIC';
-  const canSeeBirthday = isMe || birthdayVis === 'PUBLIC';
+  const canSeeEmail = canViewProfileField(visibility.emailVisibility, isMe, isFriend);
+  const canSeePhone = canViewProfileField(visibility.phoneVisibility, isMe, isFriend);
+  const canSeeBirthday = canViewProfileField(birthdayVis, isMe, isFriend);
 
   return {
     id: user.id,
     name: user.name,
-    email: isMe || canSeeContact ? user.email : '',
+    email: canSeeEmail ? user.email : '',
     emailVerified: isMe ? user.emailVerified : undefined,
     username: profile?.username || user.email.split('@')[0],
     image: user.image,
     coverImage: user.coverImage,
-    bio: profile?.bio || user.bio || '',
-    city: profile?.city || profile?.hometown || '',
+    bio: profile?.bio ?? user.bio ?? '',
+    city: profile?.city ?? profile?.hometown ?? '',
     work: profile?.work || '',
     education: profile?.education || '',
-    phone: isMe || canSeeContact ? (profile?.phone || user.phone || '') : '',
+    phone: canSeePhone ? (profile?.phone ?? user.phone ?? '') : '',
     gender: profile?.gender || '',
-    birthDate: isMe || canSeeBirthday ? (profile?.birthDate || null) : null,
-    hometown: profile?.hometown || profile?.city || '',
+    birthDate: canSeeBirthday ? profile?.birthDate ?? null : null,
+    hometown: profile?.hometown ?? profile?.city ?? '',
     languages: profile?.languages || '',
     expertise: profile?.expertise || '',
     hobbies: profile?.hobbies || '',
     interests: profile?.interests || '',
     website: profile?.website || '',
     socialLinks: profile?.socialLinks || '',
-    contactVisibility: contactVis,
+    ...visibility,
     birthdayVisibility: birthdayVis,
     role: user.role,
     createdAt: user.createdAt,
@@ -181,10 +195,11 @@ const toggleFollow = async (currentUserId: string, targetUserId: string) => {
   const cleanHandle = targetUserId.replace(/^@/, '').toLowerCase().trim();
   const targetUser = await prisma.user.findFirst({
     where: {
+      ...visibleAccount,
       OR: [
         { id: targetUserId },
         { profile: { username: cleanHandle } },
-        { email: cleanHandle },
+        { AND: [{ email: cleanHandle }, visibleProfileEmailWhere(currentUserId)] },
       ],
     },
     select: { id: true },
@@ -196,34 +211,21 @@ const toggleFollow = async (currentUserId: string, targetUserId: string) => {
     throw new ValidationError('You cannot follow yourself.');
   }
 
-  const existingFollow = await prisma.follow.findUnique({
-    where: {
-      followerId_followingId: {
-        followerId: currentUserId,
-        followingId: targetUser.id,
-      },
-    },
+  return prisma.$transaction(async (tx) => {
+    const id = targetUser.id;
+    await lockRelationshipUsers(tx, currentUserId, id);
+    if (await tx.userBlock.findFirst({ where: blockBetween(currentUserId, id), select: { blockerId: true } })) {
+      throw new NotFoundError('User to follow not found.');
+    }
+
+    const where = { followerId: currentUserId, followingId: id };
+    const { count } = await tx.follow.deleteMany({ where });
+    const following = count === 0;
+    if (following) await tx.follow.create({ data: where });
+
+    const followersCount = await tx.follow.count({ where: { followingId: id } });
+    return { following, followersCount, isFollowing: following };
   });
-
-  let following = false;
-  if (existingFollow) {
-    await prisma.follow.delete({ where: { id: existingFollow.id } });
-    following = false;
-  } else {
-    await prisma.follow.create({
-      data: {
-        followerId: currentUserId,
-        followingId: targetUser.id,
-      },
-    });
-    following = true;
-  }
-
-  const followersCount = await prisma.follow.count({
-    where: { followingId: targetUser.id },
-  });
-
-  return { following, followersCount, isFollowing: following };
 };
 
 const updateProfile = async (userId: string, data: UpdateProfileInput) => {
@@ -245,18 +247,16 @@ const updateProfile = async (userId: string, data: UpdateProfileInput) => {
     website,
     socialLinks,
     contactVisibility,
+    emailVisibility,
+    phoneVisibility,
     birthdayVisibility,
     image,
     coverImage,
   } = data;
 
-  const existingUser = await prisma.user.findUnique({
-    where: { id: userId },
-    include: { profile: true },
-  });
-
-  if (!existingUser) {
-    throw new NotFoundError('User not found.');
+  for (const [field, value] of Object.entries(data)) {
+    if (field === 'birthDate' || (field === 'username' && value === null) || value === undefined) continue;
+    if (typeof value !== 'string') throw new ValidationError(`Enter valid text for ${field}.`);
   }
 
   // Name validation
@@ -277,15 +277,6 @@ const updateProfile = async (userId: string, data: UpdateProfileInput) => {
       if (!/^[a-zA-Z0-9_]{3,30}$/.test(cleanUsername)) {
         throw new ValidationError('Username must be 3-30 characters and contain only letters, numbers, and underscores.');
       }
-      const existingUsername = await prisma.userProfile.findFirst({
-        where: {
-          username: cleanUsername,
-          NOT: { userId },
-        },
-      });
-      if (existingUsername) {
-        throw new ValidationError(`Username @${cleanUsername} is already taken. Please choose another.`);
-      }
     } else {
       cleanUsername = null;
     }
@@ -294,7 +285,8 @@ const updateProfile = async (userId: string, data: UpdateProfileInput) => {
   // Phone validation
   if (phone !== undefined) {
     const trimmedPhone = phone.trim();
-    if (trimmedPhone && !/^[+0-9\s\-()]{6,20}$/.test(trimmedPhone)) {
+    const digits = trimmedPhone.replace(/\D/g, '');
+    if (trimmedPhone && (!/^\+?[0-9\s()-]+$/.test(trimmedPhone) || digits.length < 6 || digits.length > 20)) {
       throw new ValidationError('Please enter a valid phone number (6-20 digits).');
     }
   }
@@ -306,76 +298,94 @@ const updateProfile = async (userId: string, data: UpdateProfileInput) => {
       parsedBirthDate = null;
     } else {
       const d = new Date(birthDate);
-      if (isNaN(d.getTime())) {
-        throw new ValidationError('Please enter a valid birth date.');
+      const dateOnly = typeof birthDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(birthDate);
+      if (Number.isNaN(d.getTime()) || (dateOnly && d.toISOString().slice(0, 10) !== birthDate) || d > new Date()) {
+        throw new ValidationError('Enter a valid birth date that is today or earlier.');
       }
       parsedBirthDate = d;
     }
   }
 
-  // Privacy enums validation
-  if (contactVisibility !== undefined && !['PUBLIC', 'FRIENDS', 'PRIVATE'].includes(contactVisibility)) {
-    throw new ValidationError('Contact visibility must be PUBLIC, FRIENDS, or PRIVATE.');
-  }
-  if (birthdayVisibility !== undefined && !['PUBLIC', 'FRIENDS', 'PRIVATE'].includes(birthdayVisibility)) {
-    throw new ValidationError('Birthday visibility must be PUBLIC, FRIENDS, or PRIVATE.');
+  for (const [label, visibility] of Object.entries({
+    Contact: contactVisibility,
+    Email: emailVisibility,
+    Phone: phoneVisibility,
+    Birthday: birthdayVisibility,
+  })) {
+    if (visibility !== undefined && !['PUBLIC', 'FRIENDS', 'PRIVATE'].includes(visibility)) {
+      throw new ValidationError(`${label} visibility must be PUBLIC, FRIENDS, or PRIVATE.`);
+    }
   }
 
-  // 1. Update Core User model directly
-  const updatedUser = await prisma.user.update({
-    where: { id: userId },
-    data: {
-      name: name !== undefined ? name.trim() : undefined,
-      image: image !== undefined ? image : undefined,
-      coverImage: coverImage !== undefined ? coverImage : undefined,
-      bio: bio !== undefined ? bio : undefined,
-      phone: phone !== undefined ? phone.trim() : undefined,
-    },
-  });
+  // An older client setting a shared audience applies it to both fields.
+  const legacyAudienceOverride = contactVisibility === undefined ? undefined : null;
 
-  // 2. Upsert UserProfile model with personal details
-  await prisma.userProfile.upsert({
-    where: { userId },
-    create: {
-      userId,
-      username: cleanUsername || existingUser.profile?.username || updatedUser.email.split('@')[0],
-      bio: bio !== undefined ? bio : (updatedUser.bio || ''),
-      city: city !== undefined ? city.trim() : null,
-      work: work !== undefined ? work.trim() : null,
-      education: education !== undefined ? education.trim() : null,
-      phone: phone !== undefined ? phone.trim() : (updatedUser.phone || null),
-      gender: gender !== undefined ? gender.trim() : null,
-      birthDate: parsedBirthDate !== undefined ? parsedBirthDate : null,
-      hometown: hometown !== undefined ? hometown.trim() : (city !== undefined ? city.trim() : null),
-      languages: languages !== undefined ? languages.trim() : null,
-      expertise: expertise !== undefined ? expertise.trim() : null,
-      hobbies: hobbies !== undefined ? hobbies.trim() : null,
-      interests: interests !== undefined ? interests.trim() : null,
-      website: website !== undefined ? website.trim() : null,
-      socialLinks: socialLinks !== undefined ? socialLinks.trim() : null,
-      contactVisibility: contactVisibility || 'PUBLIC',
-      birthdayVisibility: birthdayVisibility || 'FRIENDS',
-    },
-    update: {
-      username: cleanUsername !== undefined ? cleanUsername : undefined,
-      bio: bio !== undefined ? bio : undefined,
-      city: city !== undefined ? city.trim() : undefined,
-      work: work !== undefined ? work.trim() : undefined,
-      education: education !== undefined ? education.trim() : undefined,
-      phone: phone !== undefined ? phone.trim() : undefined,
-      gender: gender !== undefined ? gender.trim() : undefined,
-      birthDate: parsedBirthDate !== undefined ? parsedBirthDate : undefined,
-      hometown: hometown !== undefined ? hometown.trim() : undefined,
-      languages: languages !== undefined ? languages.trim() : undefined,
-      expertise: expertise !== undefined ? expertise.trim() : undefined,
-      hobbies: hobbies !== undefined ? hobbies.trim() : undefined,
-      interests: interests !== undefined ? interests.trim() : undefined,
-      website: website !== undefined ? website.trim() : undefined,
-      socialLinks: socialLinks !== undefined ? socialLinks.trim() : undefined,
-      contactVisibility: contactVisibility !== undefined ? contactVisibility : undefined,
-      birthdayVisibility: birthdayVisibility !== undefined ? birthdayVisibility : undefined,
-    },
-  });
+  try {
+    await prisma.$transaction(async (tx) => {
+      const updatedUser = await tx.user.update({
+        where: { id: userId },
+        data: {
+          name: name !== undefined ? name.trim() : undefined,
+          image: image !== undefined ? image : undefined,
+          coverImage: coverImage !== undefined ? coverImage : undefined,
+          bio: bio !== undefined ? bio.trim() : undefined,
+          phone: phone !== undefined ? phone.trim() : undefined,
+        },
+      });
+
+      await tx.userProfile.upsert({
+        where: { userId },
+        create: {
+          userId,
+          username: cleanUsername ?? null,
+          bio: bio !== undefined ? bio.trim() : (updatedUser.bio || ''),
+          city: city !== undefined ? city.trim() : null,
+          work: work !== undefined ? work.trim() : null,
+          education: education !== undefined ? education.trim() : null,
+          phone: phone !== undefined ? phone.trim() : (updatedUser.phone || null),
+          gender: gender !== undefined ? gender.trim() : null,
+          birthDate: parsedBirthDate !== undefined ? parsedBirthDate : null,
+          hometown: hometown !== undefined ? hometown.trim() : (city !== undefined ? city.trim() : null),
+          languages: languages !== undefined ? languages.trim() : null,
+          expertise: expertise !== undefined ? expertise.trim() : null,
+          hobbies: hobbies !== undefined ? hobbies.trim() : null,
+          interests: interests !== undefined ? interests.trim() : null,
+          website: website !== undefined ? website.trim() : null,
+          socialLinks: socialLinks !== undefined ? socialLinks.trim() : null,
+          contactVisibility: contactVisibility ?? 'PUBLIC',
+          emailVisibility,
+          phoneVisibility,
+          birthdayVisibility: birthdayVisibility || 'FRIENDS',
+        },
+        update: {
+          username: cleanUsername !== undefined ? cleanUsername : undefined,
+          bio: bio !== undefined ? bio.trim() : undefined,
+          city: city !== undefined ? city.trim() : undefined,
+          work: work !== undefined ? work.trim() : undefined,
+          education: education !== undefined ? education.trim() : undefined,
+          phone: phone !== undefined ? phone.trim() : undefined,
+          gender: gender !== undefined ? gender.trim() : undefined,
+          birthDate: parsedBirthDate !== undefined ? parsedBirthDate : undefined,
+          hometown: hometown !== undefined ? hometown.trim() : undefined,
+          languages: languages !== undefined ? languages.trim() : undefined,
+          expertise: expertise !== undefined ? expertise.trim() : undefined,
+          hobbies: hobbies !== undefined ? hobbies.trim() : undefined,
+          interests: interests !== undefined ? interests.trim() : undefined,
+          website: website !== undefined ? website.trim() : undefined,
+          socialLinks: socialLinks !== undefined ? socialLinks.trim() : undefined,
+          contactVisibility,
+          emailVisibility: emailVisibility ?? legacyAudienceOverride,
+          phoneVisibility: phoneVisibility ?? legacyAudienceOverride,
+          birthdayVisibility: birthdayVisibility !== undefined ? birthdayVisibility : undefined,
+        },
+      });
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002' && cleanUsername) {
+      throw new ValidationError(`Username @${cleanUsername} is already taken. Please choose another.`);
+    }
+    throw error;
+  }
 
   return await getUserProfile(userId, userId);
 };

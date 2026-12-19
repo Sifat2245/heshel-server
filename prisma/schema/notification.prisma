@@ -53,3 +53,15 @@ model NotificationActor {
   @@map("notification_actors")
 }
 
+
+model NotificationPreference {
+  userId         String  @id
+  user           User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  friends        Boolean @default(true)
+  groupInvites   Boolean @default(true)
+  groupJoins     Boolean @default(true)
+  reactions      Boolean @default(true)
+  comments       Boolean @default(true)
+  mentions       Boolean @default(true)
+  version        Int     @default(1)
+}

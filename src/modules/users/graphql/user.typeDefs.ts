@@ -23,6 +23,8 @@ export const userTypeDefs = /* GraphQL */ `
     website: String
     socialLinks: String
     contactVisibility: String
+    emailVisibility: String
+    phoneVisibility: String
     birthdayVisibility: String
     recipesCount: Int
     postsCount: Int
@@ -64,6 +66,7 @@ export const userTypeDefs = /* GraphQL */ `
 
   input UpdateProfileInput {
     name: String
+    username: String
     bio: String
     image: String
     coverImage: String
@@ -81,6 +84,8 @@ export const userTypeDefs = /* GraphQL */ `
     website: String
     socialLinks: String
     contactVisibility: String
+    emailVisibility: String
+    phoneVisibility: String
     birthdayVisibility: String
   }
 
@@ -115,7 +120,7 @@ export const userTypeDefs = /* GraphQL */ `
 
   type Mutation {
     updateProfile(input: UpdateProfileInput!): UserProfile!
-    updatePreferences(input: UpdatePreferencesInput!): UserPreferences!
+    updatePreferences(input: UpdatePreferencesInput!, accountId: ID): UserPreferences!
     toggleFollow(targetUserId: ID!): FollowResult!
   }
 `;

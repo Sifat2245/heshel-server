@@ -151,7 +151,7 @@ export const EmailService = {
 
     return EmailService.sendRawEmail({
       to: email,
-      subject: `[Heshel] ${otp} হলো আপনার ভেরিফিকেশন কোড (Verification Code)`,
+      subject: `[Heshel] আপনার ভেরিফিকেশন কোড (Verification Code)`,
       html,
       logLabel: 'VERIFY EMAIL OTP',
       otp,
@@ -175,7 +175,7 @@ export const EmailService = {
 
     return EmailService.sendRawEmail({
       to: email,
-      subject: `[Heshel] ${otp} হলো আপনার পাসওয়ার্ড রিসেট কোড (Password Reset OTP)`,
+      subject: `[Heshel] হলো আপনার পাসওয়ার্ড রিসেট কোড (Password Reset OTP)`,
       html,
       logLabel: 'PASSWORD RESET OTP',
       otp,
@@ -199,7 +199,7 @@ export const EmailService = {
 
     return EmailService.sendRawEmail({
       to: email,
-      subject: `[Heshel] ${otp} হলো আপনার টু-ফ্যাক্টর নিরাপত্তা কোড (2FA Security Code)`,
+      subject: `[Heshel] আপনার টু-ফ্যাক্টর নিরাপত্তা কোড (2FA Security Code)`,
       html,
       logLabel: 'TWO-FACTOR OTP',
       otp,
@@ -221,7 +221,7 @@ export const EmailService = {
   },
 
   /**
-   * Raw delivery helper with SMTP fallback to development console log
+   * Deliver account email without logging addresses or verification codes
    */
   async sendRawEmail(options: {
     to: string;
@@ -230,24 +230,11 @@ export const EmailService = {
     logLabel: string;
     otp: string;
   }): Promise<boolean> {
-    const { to, subject, html, logLabel, otp } = options;
+    const { to, subject, html, logLabel } = options;
     const client = getTransporter();
-
-    // Dev / Staging fallback logging to console
-    console.log(`\n======================================================`);
-    console.log(`✉️  [HESHEL EMAIL SERVICE] - ${logLabel}`);
-    console.log(`   To       : ${to}`);
-    console.log(`   Subject  : ${subject}`);
-    console.log(`   OTP Code : >>> ${otp} <<<`);
-    console.log(`   Expires  : 10 minutes`);
     if (!client) {
-      console.log(`   Note     : SMTP credentials not set in .env. Console delivery mode active.`);
-    }
-    console.log(`======================================================\n`);
-
-    if (!client) {
-      // SMTP not configured yet, succeed gracefully so user is never blocked
-      return true;
+      console.error(`[EmailService] SMTP unavailable for ${logLabel}.`);
+      return false;
     }
 
     try {
@@ -258,9 +245,8 @@ export const EmailService = {
         html,
       });
       return true;
-    } catch (err: any) {
-      console.error(`[EmailService Error] Failed to deliver email to ${to}:`, err.message);
-      // Return true so user flow continues; error is logged
+    } catch {
+      console.error(`[EmailService] SMTP delivery failed for ${logLabel}.`);
       return false;
     }
   },

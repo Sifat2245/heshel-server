@@ -1,3 +1,4 @@
+import { requireViewerAccount } from '../../../graphql/viewer-account.js';
 import type { GraphQLContext } from '../../../graphql/graphql.types.js';
 import { FriendsService } from '../friends.service.js';
 
@@ -63,9 +64,9 @@ export const friendsResolvers = {
       }));
     },
 
-    blockedUsers: async (_parent: unknown, _args: unknown, context: GraphQLContext) => {
-      if (!context.currentUser) return [];
-      const blocked = await FriendsService.getBlockedUsers(context.currentUser.id);
+    blockedUsers: async (_parent: unknown, args: { accountId?: string }, context: GraphQLContext) => {
+      if (!context.currentUser && args.accountId == null) return [];
+      const blocked = await FriendsService.getBlockedUsers(requireViewerAccount(context, args.accountId).id);
       return blocked.map((b: any) => ({
         id: b.id,
         name: b.name,
@@ -154,25 +155,19 @@ export const friendsResolvers = {
 
     blockUser: async (
       _parent: unknown,
-      args: { userId: string },
+      args: { userId: string; accountId?: string },
       context: GraphQLContext
     ) => {
-      if (!context.currentUser) {
-        throw new Error('Authentication required.');
-      }
-      await FriendsService.blockUser(context.currentUser.id, args.userId);
+      await FriendsService.blockUser(requireViewerAccount(context, args.accountId).id, args.userId);
       return true;
     },
 
     unblockUser: async (
       _parent: unknown,
-      args: { userId: string },
+      args: { userId: string; accountId?: string },
       context: GraphQLContext
     ) => {
-      if (!context.currentUser) {
-        throw new Error('Authentication required.');
-      }
-      await FriendsService.unblockUser(context.currentUser.id, args.userId);
+      await FriendsService.unblockUser(requireViewerAccount(context, args.accountId).id, args.userId);
       return true;
     },
   },

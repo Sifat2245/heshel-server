@@ -1,6 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "version": 2,
+  "crons": [{ "path": "/api/cron/purge-trash", "schedule": "0 3 * * *" }],
   "rewrites": [
     {
       "source": "/(.*)",

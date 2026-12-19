@@ -1,5 +1,7 @@
 import type { GraphQLContext } from '../../../graphql/graphql.types.js';
-import { UserService } from '../user.service.js';
+import { GraphQLError } from 'graphql';
+import { ValidationError } from '../../../shared/errors/app-error.js';
+import { UserService, type UpdateProfileInput } from '../user.service.js';
 
 export const userResolvers = {
   Query: {
@@ -42,23 +44,32 @@ export const userResolvers = {
   Mutation: {
     updateProfile: async (
       _parent: unknown,
-      args: { input: any },
+      args: { input: UpdateProfileInput },
       context: GraphQLContext
     ) => {
       if (!context.currentUser) {
-        throw new Error('Authentication required.');
+        throw new GraphQLError('Sign in to edit your profile.', { extensions: { code: 'UNAUTHENTICATED' } });
       }
-      const updated = await UserService.updateProfile(context.currentUser.id, args.input);
-      return await UserService.getUserProfile(context.currentUser.id, context.currentUser.id);
+      try {
+        return await UserService.updateProfile(context.currentUser.id, args.input);
+      } catch (error) {
+        if (error instanceof ValidationError) {
+          throw new GraphQLError(error.message, { extensions: { code: 'BAD_USER_INPUT' } });
+        }
+        throw error;
+      }
     },
 
     updatePreferences: async (
       _parent: unknown,
-      args: { input: any },
+      args: { input: any; accountId?: string },
       context: GraphQLContext
     ) => {
       if (!context.currentUser) {
-        throw new Error('Authentication required.');
+        throw new GraphQLError('Sign in to edit your preferences.', { extensions: { code: 'UNAUTHENTICATED' } });
+      }
+      if (args.accountId != null && args.accountId !== context.currentUser.id) {
+        throw new GraphQLError('This account is no longer active.', { extensions: { code: 'FORBIDDEN' } });
       }
       return await UserService.updatePreferences(context.currentUser.id, args.input);
     },

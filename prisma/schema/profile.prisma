@@ -18,6 +18,8 @@ model UserProfile {
   website            String?
   socialLinks        String?
   contactVisibility  String    @default("PUBLIC")
+  emailVisibility    String?
+  phoneVisibility    String?
   birthdayVisibility String    @default("FRIENDS")
   version            Int       @default(1)
   createdAt          DateTime  @default(now())

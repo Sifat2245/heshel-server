@@ -7,6 +7,7 @@ import corsMiddleware from './config/cors.js';
 import yoga from './graphql/yoga.js';
 import appRouter from './routes.js';
 import errorHandler from './middleware/error-handler.js';
+import { runTrashCleanup } from './modules/posts/post-trash.cron.js';
 import { env } from './config/env.js';
 
 const app = express();
@@ -59,6 +60,8 @@ app.use(yoga.graphqlEndpoint, apiLimiter, (req, res) => yoga(req, res, { res }))
 // 6. Express Body Parsers (For REST API endpoints)
 app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));
+
+app.get('/api/cron/purge-trash', apiLimiter, runTrashCleanup);
 
 // 7. Modular Application REST Routes (/api/v1 and /api)
 app.use('/api/v1', apiLimiter, appRouter);

@@ -66,6 +66,7 @@ model User {
   blocksReceived         UserBlock[]         @relation("BlocksReceived")
   hiddenPosts              UserHiddenPost[]
   recentSearches           RecentSearch[]
+  notificationPreference  NotificationPreference?
   notificationsReceived    Notification[]    @relation("NotificationsReceived")
   notificationsActed       Notification[]    @relation("NotificationsActed")
   notificationActors       NotificationActor[]
@@ -84,6 +85,8 @@ model Session {
   userAgent String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([userId, expiresAt])
 }
 
 model Account {
@@ -130,6 +133,7 @@ model TwoFactor {
   userId                  String
   user                    User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   verified                Boolean   @default(true)
+  needsReenrollment       Boolean   @default(true)
   failedVerificationCount Int       @default(0)
   lockedUntil             DateTime?
   createdAt               DateTime  @default(now())

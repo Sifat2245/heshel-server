@@ -1,3 +1,4 @@
+import { lockActiveAccount } from '../../lib/auth-security.js';
 import type { GroupLeadershipRole, GroupRole, Prisma } from '../../generated/prisma/client.js';
 import prisma from '../../lib/prisma.js';
 import { NotificationService } from '../notifications/notification.service.js';
@@ -64,11 +65,12 @@ export async function inviteGroupLeadership(inviterId: string, groupId: string, 
 export async function respondGroupLeadershipInvitation(userId: string, invitationId: string, action: 'ACCEPT' | 'DECLINE') {
   const source = await prisma.groupLeadershipInvitation.findFirst({
     where: { id: invitationId, member: { userId } },
-    select: { groupId: true },
+    select: { groupId: true, role: true },
   });
   if (!source) throw new Error('Leadership invitation not found.');
 
   const status = await prisma.$transaction(async (tx) => {
+    if (action === 'ACCEPT' && source.role === 'OWNER') await lockActiveAccount(tx, userId);
     await lockGroupRow(tx, source.groupId);
     const invitation = await tx.groupLeadershipInvitation.findFirst({
       where: { id: invitationId, groupId: source.groupId, member: { userId } },
