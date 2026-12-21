@@ -22,6 +22,19 @@ export function groupPostAccess(viewerId?: string, includeArchived = false): Pri
   return { OR: allowed };
 }
 
+export function profilePostAccess(viewerId?: string): Prisma.PostWhereInput {
+  if (!viewerId) return { profileRecipientId: null };
+  return {
+    OR: [
+      { profileRecipientId: null },
+      {
+        OR: [{ authorId: viewerId }, { profileRecipientId: viewerId }],
+        profileRecipient: { is: { ...visibleAccount, ...unblockedUser(viewerId) } },
+      },
+    ],
+  };
+}
+
 export function visiblePosts(viewerId?: string, includeUnpublished = false): Prisma.PostWhereInput {
   const audience: Prisma.PostWhereInput[] = [
     { audience: 'PUBLIC' },
@@ -32,6 +45,7 @@ export function visiblePosts(viewerId?: string, includeUnpublished = false): Pri
     audience.push(
       { groupId: { not: null } },
       { authorId: viewerId },
+      { profileRecipientId: viewerId },
       { audience: 'FRIENDS', author: { friendshipsAsLow: { some: { userHighId: viewerId } } } },
       { audience: 'FRIENDS', author: { friendshipsAsHigh: { some: { userLowId: viewerId } } } },
     );
@@ -53,7 +67,7 @@ export function visiblePosts(viewerId?: string, includeUnpublished = false): Pri
       ...visibleAccount,
       ...unblockedUser(viewerId),
     },
-    AND: [groupPostAccess(viewerId, true), { OR: audience }, { OR: status }],
+    AND: [profilePostAccess(viewerId), groupPostAccess(viewerId, true), { OR: audience }, { OR: status }],
   };
 }
 

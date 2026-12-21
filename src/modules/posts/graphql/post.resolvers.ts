@@ -159,6 +159,7 @@ export const postResolvers = {
 
       const where: any = {
         status: 'PUBLISHED',
+        profileRecipientId: null,
         deletedAt: null,
         ...visiblePostAuthor,
       };
@@ -364,6 +365,26 @@ export const postResolvers = {
         } else {
           where.audience = 'PUBLIC';
         }
+      }
+
+      if (upperFilter === 'PROFILE' && authorId && !groupId && currentUserId) {
+        const ownProfilePosts = {
+          authorId,
+          profileRecipientId: null,
+          ...(where.audience ? { audience: where.audience } : {}),
+        };
+        delete where.authorId;
+        delete where.audience;
+        delete where.profileRecipientId;
+        const receivedProfilePosts = {
+          profileRecipientId: authorId,
+          ...(currentUserId === authorId ? {} : { authorId: currentUserId }),
+        };
+        where.AND = [
+          ...(where.AND || []),
+          { OR: [ownProfilePosts, receivedProfilePosts] },
+          visiblePosts(currentUserId),
+        ];
       }
 
       where.AND = [
@@ -678,7 +699,7 @@ export const postResolvers = {
 
     repostPost: async (
       _parent: unknown,
-      args: { originalPostId: string; caption?: string; audience?: any },
+      args: { originalPostId: string; caption?: string; audience?: any; groupId?: string; profileRecipientId?: string },
       context: GraphQLContext
     ) => {
       if (!context.currentUser) {
@@ -688,8 +709,9 @@ export const postResolvers = {
         context.currentUser.id,
         args.originalPostId,
         args.caption,
-        undefined,
-        args.audience
+        args.groupId,
+        args.audience,
+        args.profileRecipientId
       );
       return {
         ...repost,

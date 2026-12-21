@@ -150,6 +150,7 @@ export const postTypeDefs = /* GraphQL */ `
   }
 
   type Post {
+    profileRecipientId: ID
     hasPendingEdit: Boolean
     id: ID!
     authorId: String!
@@ -278,7 +279,7 @@ export const postTypeDefs = /* GraphQL */ `
       maxTime: Int
       tag: String
       search: String
-      authorId: ID
+    authorId: ID
       groupId: ID
       groupFeatured: Boolean
       groupSort: GroupPostSort
@@ -301,7 +302,7 @@ export const postTypeDefs = /* GraphQL */ `
   type Mutation {
     createPost(input: CreatePostInput!): Post!
     updatePost(id: ID!, input: UpdatePostInput!): Post!
-    repostPost(originalPostId: ID!, caption: String, audience: PostAudience): Post!
+    repostPost(originalPostId: ID!, caption: String, audience: PostAudience, groupId: ID, profileRecipientId: ID): Post!
     toggleLike(postId: ID!): LikeResult!
     setPostReaction(postId: ID!, reaction: PostReaction): PostReactionSummary!
     toggleCommentLike(commentId: ID!): LikeResult!

@@ -6,6 +6,9 @@ model Post {
   groupId         String?
   group           Group?      @relation(fields: [groupId], references: [id], onDelete: Cascade)
   groupFeaturedAt DateTime?
+  profileRecipientId String?
+  profileRecipient User? @relation("ProfilePostRecipient", fields: [profileRecipientId], references: [id], onDelete: Cascade)
+  shareMessages PostShareMessage[]
   
   postType        PostType      @default(CASUAL)
   status          PostStatus    @default(PUBLISHED)
@@ -53,6 +56,7 @@ model Post {
   updatedAt       DateTime    @updatedAt
   deletedAt       DateTime?
 
+  @@index([profileRecipientId, createdAt, id])
   @@index([authorId])
   @@index([groupId])
   @@index([groupId, groupFeaturedAt, id])

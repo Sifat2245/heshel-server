@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { Prisma, type Post } from '../../generated/prisma/client.js';
 import { unblockedUser } from '../../shared/privacy/user-block.js';
+import { requireShareablePost, shareFriendWhere } from './post-sharing.js';
+import { lockRelationshipUsers } from '../../shared/privacy/user-block.js';
 import { groupPostAccess, visibleCommentThread, visiblePosts } from './post-visibility.js';
 import prisma from '../../lib/prisma.js';
 import { paginationUtils } from '../../shared/pagination/pagination.js';
@@ -116,6 +118,7 @@ const getFeed = async (query: GetFeedParams, currentUserId?: string) => {
 
   const where: any = {
     status: 'PUBLISHED',
+    profileRecipientId: null,
     deletedAt: null,
     ...visiblePostAuthor,
   };
@@ -630,53 +633,43 @@ const repostPost = async (
   authorId: string,
   originalPostId: string,
   caption?: string,
-  groupId?: string,
-  audience?: any,
+  groupId?: string | null,
+  audience: Prisma.PostCreateInput['audience'] = 'PUBLIC',
+  profileRecipientId?: string | null,
 ) => {
-  if (!originalPostId) throw new Error('Original post ID is required to share.');
-
-  const original = await prisma.post.findFirst({
-    where: { id: originalPostId, ...visiblePosts(authorId) },
-  });
-  if (!original) throw new Error('Original post not found.');
-
-  if (original.audience === 'ONLY_ME') {
-    throw new Error('This post is private and cannot be shared.');
+  if (groupId && profileRecipientId) throw new Error('Choose one share destination.');
+  const note = caption?.trim();
+  if (note && note.length > 5000) throw new Error('Keep the caption under 5,000 characters.');
+  const originalId = await requireShareablePost(prisma, authorId, originalPostId);
+  if (groupId) {
+    return createPost(authorId, { groupId, postType: 'REPOST', caption: note }, 'USER', originalId);
   }
 
-  const resolvedGroupId =
-    typeof groupId === 'string' &&
-    groupId.trim() &&
-    !['PUBLIC', 'FRIENDS', 'ONLY_ME'].includes(groupId)
-      ? groupId.trim()
-      : null;
-
-  if (resolvedGroupId) {
-    return createPost(authorId, {
-      groupId: resolvedGroupId,
-      postType: 'REPOST',
-      caption,
-    }, 'USER', original.id);
-  }
-
-  return await prisma.post.create({
+  const publish = (db: Prisma.TransactionClient) => db.post.create({
     data: {
       authorId,
-      groupId: resolvedGroupId,
+      profileRecipientId: profileRecipientId ?? null,
       postType: 'REPOST',
       status: 'PUBLISHED',
-      audience: audience || 'PUBLIC',
-      caption,
-      originalPostId: original.id,
+      audience: profileRecipientId ? 'ONLY_ME' : audience ?? 'PUBLIC',
+      caption: note,
+      originalPostId: originalId,
     },
     include: {
       author: { select: { id: true, name: true, image: true } },
-      originalPost: {
-        include: {
-          author: { select: { id: true, name: true, image: true } },
-        },
-      },
+      originalPost: { include: { author: { select: { id: true, name: true, image: true } } } },
     },
+  });
+
+  if (!profileRecipientId) return publish(prisma);
+  return prisma.$transaction(async (tx) => {
+    await lockRelationshipUsers(tx, authorId, profileRecipientId);
+    const recipient = await tx.user.findFirst({
+      where: { id: profileRecipientId, ...shareFriendWhere(authorId) },
+      select: { id: true },
+    });
+    if (!recipient) throw new Error('You can only share to a current friend’s profile.');
+    return publish(tx);
   });
 };
 
@@ -1122,6 +1115,7 @@ const updatePost = async (userId: string, userRole: string, id: string, input: P
     const draft = (revision?.content ?? {}) as PostEditContent;
     const { reviewToken: _token, poll, ...requested } = input;
     const fields = { ...requested };
+    if (post.profileRecipientId) delete fields.audience;
     if (fields.caption !== undefined || fields.mentionedUserIds) {
       const currentCaption = draft.caption !== undefined ? draft.caption : post.caption;
       fields.mentionedUserIds = await NotificationService.resolveMentionedUserIdsFromContent(
@@ -1175,7 +1169,7 @@ const updatePost = async (userId: string, userRole: string, id: string, input: P
     await NotificationService.notifyGroupPostPending(saved.post, saved.group, saved.newRevisionId).catch(console.error);
   }
   if (saved.previousMentions && saved.post.status === 'PUBLISHED') {
-    await NotificationService.notifyPostMentions(saved.post, saved.previousMentions, userId).catch(console.error);
+    if (!saved.post.profileRecipientId) await NotificationService.notifyPostMentions(saved.post, saved.previousMentions, userId).catch(console.error);
   }
   return { ...await getPostById(id, userId, false), hasPendingEdit: saved.pendingEdit };
 };

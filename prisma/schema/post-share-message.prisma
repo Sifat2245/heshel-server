@@ -1,0 +1,18 @@
+model PostShareMessage {
+  id          String   @id @default(cuid())
+  requestId   String
+  senderId    String
+  recipientId String
+  postId      String?
+  note        String   @default("") @db.Text
+  createdAt   DateTime @default(now())
+  readAt      DateTime?
+  sender      User     @relation("SentPostShareMessages", fields: [senderId], references: [id], onDelete: Cascade)
+  recipient   User     @relation("ReceivedPostShareMessages", fields: [recipientId], references: [id], onDelete: Cascade)
+  post        Post?    @relation(fields: [postId], references: [id], onDelete: SetNull)
+
+  @@unique([senderId, recipientId, requestId], map: "PostShareMessage_delivery_key")
+  @@index([senderId, createdAt, id])
+  @@index([recipientId, createdAt, id])
+  @@index([postId])
+}

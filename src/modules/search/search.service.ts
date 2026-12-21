@@ -478,6 +478,7 @@ export class SearchService {
 
     // 3. Build Post Query Filters
     const postWhere: any = {
+      profileRecipientId: null,
       deletedAt: null,
       status: 'PUBLISHED',
       ...visiblePostAuthor,
