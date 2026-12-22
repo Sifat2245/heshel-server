@@ -25,12 +25,17 @@ import { mealPlannerTypeDefs, mealPlannerResolvers } from '../modules/kitchen/me
 
 import { postShareTypeDefs, postShareResolvers } from '../modules/messenger/post-share.graphql.js';
 
+import { messengerResolvers, messengerTypeDefs } from '../modules/messenger/direct-message.graphql.js';
+import { messageRequestResolvers, messageRequestTypeDefs } from '../modules/messenger/message-request.graphql.js';
+
 export const schema = createSchema({
   typeDefs: [
     healthTypeDefs,
     userTypeDefs,
     postTypeDefs,
     postShareTypeDefs,
+    messengerTypeDefs,
+    messageRequestTypeDefs,
     postDraftTypeDefs,
     friendsTypeDefs,
     groupTypeDefs,
@@ -46,6 +51,8 @@ export const schema = createSchema({
     userResolvers,
     postResolvers,
     postShareResolvers,
+    messengerResolvers,
+    messageRequestResolvers,
     postDraftResolvers,
     friendsResolvers,
     groupResolvers,

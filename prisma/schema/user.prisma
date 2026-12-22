@@ -25,6 +25,12 @@ model User {
   passkeys      Passkey[]
 
   // Relations
+  messengerPreference MessengerPreference?
+  directMessageReactions DirectMessageReaction[]
+  sentDirectMessageRequests DirectMessageRequest[] @relation("SentDirectMessageRequests")
+  receivedDirectMessageRequests DirectMessageRequest[] @relation("ReceivedDirectMessageRequests")
+  chatPreferences DirectChatPreference[] @relation("ChatPreferenceOwner")
+  peerChatPreferences DirectChatPreference[] @relation("ChatPreferencePeer")
   posts         Post[]
   profileReceivedPosts Post[] @relation("ProfilePostRecipient")
   sentPostShareMessages PostShareMessage[] @relation("SentPostShareMessages")

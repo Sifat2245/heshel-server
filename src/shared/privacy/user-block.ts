@@ -1,4 +1,4 @@
-import type { Prisma } from '../../generated/prisma/client.js';
+import { Prisma } from '../../generated/prisma/client.js';
 
 export function unblockedUser(viewerId?: string): Prisma.UserWhereInput {
   return viewerId ? {
@@ -15,6 +15,6 @@ export function blockBetween(firstId: string, secondId: string): Prisma.UserBloc
 }
 
 // Use the same lock order for writes that create or remove a relationship.
-export async function lockRelationshipUsers(tx: Prisma.TransactionClient, firstId: string, secondId: string) {
-  await tx.$queryRaw`SELECT id FROM "User" WHERE id IN (${firstId}, ${secondId}) ORDER BY id FOR NO KEY UPDATE`;
+export async function lockRelationshipUsers(tx: Prisma.TransactionClient, firstId: string, ...otherIds: string[]) {
+  await tx.$queryRaw`SELECT id FROM "User" WHERE id IN (${Prisma.join([firstId, ...otherIds])}) ORDER BY id FOR NO KEY UPDATE`;
 }

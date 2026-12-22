@@ -1,8 +1,10 @@
+import { notifyDirectChange } from './direct-message.graphql.js';
 import type { GraphQLContext } from '../../graphql/graphql.types.js';
 import { requireViewerAccount } from '../../graphql/viewer-account.js';
 import { visibleAccount } from '../../shared/privacy/account-visibility.js';
-import { unblockedUser } from '../../shared/privacy/user-block.js';
+import { lockRelationshipUsers, unblockedUser } from '../../shared/privacy/user-block.js';
 import { requireShareablePost, shareFriendWhere } from '../posts/post-sharing.js';
+import { messengerContactWhere, messengerSendWhere, restoreArchivedChats } from './messenger-contact.js';
 
 export const postShareTypeDefs = /* GraphQL */ `
   type PostShareFriend {
@@ -28,7 +30,7 @@ export const postShareTypeDefs = /* GraphQL */ `
   }
 
   extend type Query {
-    postShareFriends(first: Int, after: ID, search: String): PostShareFriendPage!
+    postShareFriends(first: Int, after: ID, search: String, messengerOnly: Boolean): PostShareFriendPage!
     myPostShareMessages: [PostShareMessage!]!
   }
 
@@ -44,7 +46,7 @@ export const postShareResolvers = {
   Query: {
     postShareFriends: async (
       _: unknown,
-      { first, after, search }: { first?: number; after?: string; search?: string },
+      { first, after, search, messengerOnly }: { first?: number; after?: string; search?: string; messengerOnly?: boolean },
       context: GraphQLContext,
     ) => {
       const { id } = requireViewerAccount(context);
@@ -52,7 +54,7 @@ export const postShareResolvers = {
       const keyword = search?.trim().slice(0, 100);
       const friends = await context.prisma.user.findMany({
         where: {
-          ...shareFriendWhere(id),
+          ...(messengerOnly ? messengerSendWhere(id, messengerContactWhere(id)) : shareFriendWhere(id)),
           ...(after ? { id: { gt: after } } : {}),
           ...(keyword ? {
             AND: [{ OR: [
@@ -73,9 +75,9 @@ export const postShareResolvers = {
       const { id } = requireViewerAccount(context);
       const otherPerson = { ...visibleAccount, ...unblockedUser(id) };
       const messages = await context.prisma.postShareMessage.findMany({
-        where: { OR: [
-          { senderId: id, recipient: otherPerson },
-          { recipientId: id, sender: otherPerson },
+        where: { isPostShare: true, removedAt: null, OR: [
+          { senderId: id, recipient: otherPerson, hiddenFromSender: false },
+          { recipientId: id, sender: otherPerson, hiddenFromRecipient: false },
         ] },
         select: {
           id: true, note: true, postId: true, createdAt: true, readAt: true,
@@ -95,7 +97,7 @@ export const postShareResolvers = {
       args: { postId: string; recipientIds: string[]; note?: string | null; requestId: string },
       context: GraphQLContext,
     ) => {
-      const { id: senderId } = requireViewerAccount(context);
+      const { id: senderId, name, image } = requireViewerAccount(context);
       const { postId, requestId } = args;
       const recipientIds = [...new Set(args.recipientIds)];
       const note = args.note?.trim() ?? '';
@@ -106,24 +108,36 @@ export const postShareResolvers = {
         throw new Error('Could not send this share request.');
       }
 
-      await context.prisma.$transaction(async (db) => {
+      const created = await context.prisma.$transaction(async (db) => {
+        await lockRelationshipUsers(db, senderId, ...recipientIds);
         await requireShareablePost(db, senderId, postId);
         const count = await db.user.count({
-          where: { id: { in: recipientIds }, ...shareFriendWhere(senderId) },
+          where: { id: { in: recipientIds }, ...messengerSendWhere(senderId, messengerContactWhere(senderId)) },
         });
         if (count !== recipientIds.length) throw new Error('One or more selected friends are no longer available.');
-        await db.postShareMessage.createMany({
+        const messages = await db.postShareMessage.createManyAndReturn({
+          select: { recipientId: true },
           data: recipientIds.map((recipientId) => ({ senderId, recipientId, postId, requestId, note })),
           skipDuplicates: true,
         });
+        if (messages.length === 0) return [];
+        await restoreArchivedChats(db, senderId, messages.map(({ recipientId }) => recipientId));
+        const preferences = await db.directChatPreference.findMany({
+          where: { peerId: senderId, userId: { in: messages.map(({ recipientId }) => recipientId) }, OR: [{ muted: true }, { restricted: true }] },
+          select: { userId: true },
+        });
+        const muted = new Set(preferences.map(({ userId }) => userId));
+        return messages.map(({ recipientId }) => ({ recipientId, muted: muted.has(recipientId) }));
       });
+      for (const message of created) notifyDirectChange(senderId, message.recipientId, 'new', message.muted, { sender: { id: senderId, name, image } });
       return true;
     },
 
     markPostShareMessagesRead: async (_: unknown, { senderId }: { senderId: string }, context: GraphQLContext) => {
       const { id: recipientId } = requireViewerAccount(context);
       await context.prisma.postShareMessage.updateMany({
-        where: { senderId, recipientId, readAt: null },
+        where: { senderId, recipientId, isPostShare: true, readAt: null, hiddenFromRecipient: false,
+          recipient: { chatPreferences: { none: { peerId: senderId, restricted: true } } } },
         data: { readAt: new Date() },
       });
       return true;

@@ -7,6 +7,19 @@ model PostShareMessage {
   note        String   @default("") @db.Text
   createdAt   DateTime @default(now())
   readAt      DateTime?
+  deliveredAt DateTime?
+  editedAt    DateTime?
+  removedAt   DateTime?
+  hiddenFromSender    Boolean @default(false)
+  hiddenFromRecipient Boolean @default(false)
+  isPostShare Boolean  @default(true)
+  replyToId   String?
+  replyTo     PostShareMessage? @relation("MessageReplies", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies     PostShareMessage[] @relation("MessageReplies")
+  photo       Bytes?
+  photoType   String?
+  media       Json?
+  reactions   DirectMessageReaction[]
   sender      User     @relation("SentPostShareMessages", fields: [senderId], references: [id], onDelete: Cascade)
   recipient   User     @relation("ReceivedPostShareMessages", fields: [recipientId], references: [id], onDelete: Cascade)
   post        Post?    @relation(fields: [postId], references: [id], onDelete: SetNull)
@@ -15,4 +28,76 @@ model PostShareMessage {
   @@index([senderId, createdAt, id])
   @@index([recipientId, createdAt, id])
   @@index([postId])
+  @@index([senderId, recipientId, createdAt, id], map: "DirectMessage_pair_history_idx")
+  @@index([replyToId])
+}
+
+model DirectMessageReaction {
+  messageId String
+  userId    String
+  emoji     String
+  message   PostShareMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  user      User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([messageId, userId])
+  @@index([userId])
+}
+
+model MessengerPreference {
+  userId       String @id
+  user         User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  activeStatus Boolean @default(true)
+  typingSound  Boolean @default(false)
+  messageSound Boolean @default(true)
+  lastActiveAt DateTime?
+  doNotDisturbUntil DateTime?
+  allowRequests Boolean @default(true)
+}
+
+model DirectChatPreference {
+  userId   String
+  peerId   String
+  muted    Boolean @default(false)
+  unread   Boolean @default(false)
+  blocksMessages Boolean @default(false)
+  archived Boolean @default(false)
+  restricted Boolean @default(false)
+  user     User @relation("ChatPreferenceOwner", fields: [userId], references: [id], onDelete: Cascade)
+  peer     User @relation("ChatPreferencePeer", fields: [peerId], references: [id], onDelete: Cascade)
+
+  @@id([userId, peerId])
+  @@index([peerId])
+}
+
+enum DirectMessageRequestStatus {
+  PENDING
+  ACCEPTED
+  DECLINED
+}
+
+model DirectMessageRequest {
+  senderId String
+  recipientId String
+  note String @db.Text
+  status DirectMessageRequestStatus @default(PENDING)
+  createdAt DateTime @default(now())
+  sender User @relation("SentDirectMessageRequests", fields: [senderId], references: [id], onDelete: Cascade)
+  recipient User @relation("ReceivedDirectMessageRequests", fields: [recipientId], references: [id], onDelete: Cascade)
+  messages DirectMessageRequestMessage[]
+
+  @@id([senderId, recipientId])
+  @@index([recipientId, status, createdAt, senderId])
+}
+
+model DirectMessageRequestMessage {
+  id Int @id @default(autoincrement())
+  senderId String
+  recipientId String
+  requestKey String
+  note String @db.Text
+  createdAt DateTime @default(now())
+  request DirectMessageRequest @relation(fields: [senderId, recipientId], references: [senderId, recipientId], onDelete: Cascade)
+
+  @@unique([senderId, recipientId, requestKey], map: "DirectMessageRequestMessage_request_key")
+  @@index([senderId, recipientId, id], map: "DirectMessageRequestMessage_history_idx")
 }

@@ -3,6 +3,7 @@ import { Server as SocketIOServer, type Socket } from 'socket.io';
 import { env } from '../config/env.js';
 import { allowedOrigins, isOriginAllowed } from '../config/cors.js';
 import prisma from '../lib/prisma.js';
+import { messengerConversationWhere, withUnrestrictedPresence } from '../modules/messenger/messenger-contact.js';
 import {
   resolveUserFromHeaders,
   type AuthenticatedUser,
@@ -87,13 +88,7 @@ export function initSocketServer(httpServer: HttpServer): SocketIOServer {
     }
     userSockets.add(socket.id);
 
-    socket.emit('presence:list', {
-      onlineUserIds: Array.from(onlineSocketsByUser.keys()),
-    });
-
-    if (wasOffline) {
-      socket.broadcast.emit('presence:online', { userId: user.id });
-    }
+    if (wasOffline) void publishMessengerPresence(user.id).catch(() => {});
 
     // Group room subscription (validates current membership for private groups)
     socket.on('group:join', async (groupId: string) => {
@@ -128,43 +123,64 @@ export function initSocketServer(httpServer: HttpServer): SocketIOServer {
       }
     });
 
-    // Conversation & typing hooks (ready for durable messaging)
-    socket.on('conversation:join', (conversationId: string) => {
-      if (conversationId && typeof conversationId === 'string') {
-        socket.join(`conversation:${conversationId}`);
-      }
-    });
+    let lastTyping = 0;
+    let typingVersion = 0;
+    let requestedTypingPeer: string | undefined;
+    let activeTypingPeer: string | undefined;
 
-    socket.on('conversation:leave', (conversationId: string) => {
-      if (conversationId && typeof conversationId === 'string') {
-        socket.leave(`conversation:${conversationId}`);
-      }
-    });
+    const stopTyping = () => {
+      if (activeTypingPeer) emitToUser(activeTypingPeer, 'messenger:typing', { peerId: user.id, typing: false });
+      activeTypingPeer = undefined;
+    };
 
-    socket.on(
-      'chat:typing',
-      (payload: { conversationId?: string; recipientId?: string; isTyping?: boolean }) => {
-        if (!payload) return;
-        const data = {
-          userId: user.id,
-          conversationId: payload.conversationId,
-          isTyping: Boolean(payload.isTyping),
-        };
-        if (payload.conversationId) {
-          socket.to(`conversation:${payload.conversationId}`).emit('chat:typing', data);
-        } else if (payload.recipientId) {
-          io.to(`user:${payload.recipientId}`).emit('chat:typing', data);
+    socket.on('messenger:typing', async (payload: { peerId?: string; typing?: boolean }) => {
+      const peerId = payload?.peerId;
+      if (typeof peerId !== 'string' || peerId.length > 128 ||
+          typeof payload.typing !== 'boolean' || peerId === user.id) return;
+
+      if (!payload.typing) {
+        if (requestedTypingPeer !== peerId) return;
+        requestedTypingPeer = undefined;
+        typingVersion++;
+        stopTyping();
+        return;
+      }
+
+      const now = Date.now();
+      if (now - lastTyping < 900) return;
+      lastTyping = now;
+      const version = ++typingVersion;
+      requestedTypingPeer = peerId;
+      if (activeTypingPeer && activeTypingPeer !== peerId) stopTyping();
+
+      try {
+        const peer = await prisma.user.findFirst({
+          where: { ...withUnrestrictedPresence(user.id, messengerConversationWhere(user.id)), id: peerId }, select: { id: true },
+        });
+        if (version !== typingVersion || !socket.connected) return;
+        if (!peer) {
+          stopTyping();
+          return;
         }
+        activeTypingPeer = peer.id;
+        emitToUser(peer.id, 'messenger:typing', { peerId: user.id, typing: true });
+      } catch {
+        // Typing is ephemeral. Durable delivery does not depend on it.
       }
-    );
+    });
 
     socket.on('disconnect', () => {
+      stopTyping();
       const sockets = onlineSocketsByUser.get(user.id);
       if (sockets) {
         sockets.delete(socket.id);
         if (sockets.size === 0) {
           onlineSocketsByUser.delete(user.id);
-          socket.broadcast.emit('presence:offline', { userId: user.id });
+          void prisma.messengerPreference.upsert({
+            where: { userId: user.id },
+            create: { userId: user.id, lastActiveAt: new Date() },
+            update: { lastActiveAt: new Date() },
+          }).then(() => publishMessengerPresence(user.id)).catch(() => {});
         }
       }
     });
@@ -187,23 +203,22 @@ export function emitToGroup(groupId: string, event: string, payload: unknown): v
   ioInstance?.to(`group:${groupId}`).emit(event, payload);
 }
 
-export function emitToConversation(
-  conversationId: string,
-  event: string,
-  payload: unknown
-): void {
-  ioInstance?.to(`conversation:${conversationId}`).emit(event, payload);
-}
-
 export function isUserOnline(userId: string): boolean {
   const sockets = onlineSocketsByUser.get(userId);
   return Boolean(sockets && sockets.size > 0);
 }
 
-export function getOnlineUserIds(): string[] {
-  return Array.from(onlineSocketsByUser.keys());
+export async function publishMessengerPresence(userId: string) {
+  if (!ioInstance) return;
+  const [setting, friends] = await Promise.all([
+    prisma.messengerPreference.findUnique({ where: { userId }, select: { activeStatus: true, lastActiveAt: true } }),
+    prisma.user.findMany({ where: withUnrestrictedPresence(userId, messengerConversationWhere(userId)), select: { id: true } }),
+  ]);
+  const enabled = setting?.activeStatus !== false;
+  const online = enabled && isUserOnline(userId);
+  const event = { peerId: userId, online, lastActiveAt: enabled && !online ? setting?.lastActiveAt?.toISOString() ?? null : null };
+  for (const friend of friends) emitToUser(friend.id, 'messenger:presence', event);
 }
-
 
 export function disconnectAuthSessions(ids: string[]) {
   for (const id of ids) ioInstance?.in(`session:${id}`).disconnectSockets(true);

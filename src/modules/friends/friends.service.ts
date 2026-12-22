@@ -1,3 +1,4 @@
+import { emitToUser } from '../../realtime/socket.js';
 import { blockBetween, lockRelationshipUsers } from '../../shared/privacy/user-block.js';
 import { visibleAccount } from '../../shared/privacy/account-visibility.js';
 import { NotFoundError } from '../../shared/errors/app-error.js';
@@ -731,6 +732,8 @@ export class FriendsService {
       await tx.follow.deleteMany({ where: followsBetween(blockerId, blockedId) });
     });
 
+    emitToUser(blockerId, 'messenger:privacy-changed', { peerId: blockedId });
+    emitToUser(blockedId, 'messenger:privacy-changed', { peerId: blockerId });
     return { success: true, message: 'User blocked' };
   }
 
