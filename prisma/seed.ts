@@ -3,6 +3,7 @@ import auth from '../src/lib/auth.js';
 import { hashPassword } from 'better-auth/crypto';
 import { seed100Users } from './seed-100-users.js';
 import { seedFriendships } from './seed-friendships.js';
+import { seedFeed } from './seed-feed.js';
 
 async function main() {
   console.log('[Seed] Seeding Heshel database in NeonDB...');
@@ -131,7 +132,9 @@ async function main() {
   // 5. Seed sample friendships & mutual networks
   await seedFriendships();
 
-  console.log('[Seed] Database users verification and seeding completed successfully!');
+  await seedFeed();
+
+  console.log('[Seed] Database seeding completed successfully!');
 }
 
 main()
