@@ -9,6 +9,7 @@ import appRouter from './routes.js';
 import errorHandler from './middleware/error-handler.js';
 import { runTrashCleanup } from './modules/posts/post-trash.cron.js';
 import { env } from './config/env.js';
+import { getIO } from './realtime/socket.js';
 
 const app = express();
 
@@ -80,7 +81,7 @@ app.get('/', (_req: Request, res: Response) => {
 });
 
 app.get('/health', (_req: Request, res: Response) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+  res.json({ status: 'ok', realtime: Boolean(getIO()), timestamp: new Date().toISOString() });
 });
 
 // 7. Centralized Error Handling Middleware

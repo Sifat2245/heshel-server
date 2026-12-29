@@ -2,6 +2,7 @@ import type { Request, Response } from 'express';
 import { CatchAsync } from '../../shared/utils/catch-async.js';
 import { sendResponse } from '../../shared/utils/send-response.js';
 import { AuthService } from './auth.service.js';
+import { requirePersonalAccount } from '../../lib/shared-demo-account.js';
 
 const signup = CatchAsync(async (req: Request, res: Response) => {
   const result = await AuthService.signup(req.body);
@@ -102,6 +103,7 @@ const changePassword = CatchAsync(async (req: Request, res: Response) => {
 });
 
 const getSessions = CatchAsync(async (req: Request, res: Response) => {
+  requirePersonalAccount(req.user!.email);
   const result = await AuthService.getSessions(req.user!.id, req.session?.id);
   sendResponse(res, {
     statusCode: 200,
@@ -112,6 +114,7 @@ const getSessions = CatchAsync(async (req: Request, res: Response) => {
 });
 
 const revokeSession = CatchAsync(async (req: Request, res: Response) => {
+  requirePersonalAccount(req.user!.email);
   const sessionId = req.params.sessionId as string;
   const result = await AuthService.revokeSession(req.user!.id, sessionId, req.session?.id);
   sendResponse(res, {
@@ -123,6 +126,7 @@ const revokeSession = CatchAsync(async (req: Request, res: Response) => {
 });
 
 const revokeOtherSessions = CatchAsync(async (req: Request, res: Response) => {
+  requirePersonalAccount(req.user!.email);
   const result = await AuthService.revokeOtherSessions(req.user!.id, req.session?.id);
   sendResponse(res, {
     statusCode: 200,

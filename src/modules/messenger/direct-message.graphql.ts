@@ -1,11 +1,12 @@
 import { Prisma } from '../../generated/prisma/client.js';
 import type { GraphQLContext } from '../../graphql/graphql.types.js';
 import { requireViewerAccount } from '../../graphql/viewer-account.js';
-import { emitToUser, isUserOnline, publishMessengerPresence } from '../../realtime/socket.js';
+import { emitToUser, invalidateMessengerTyping, isUserOnline, publishMessengerPresence } from '../../realtime/socket.js';
+import { recordMessengerTiming } from '../../realtime/messenger-metrics.js';
 import { visibleAccount } from '../../shared/privacy/account-visibility.js';
 import { lockRelationshipUsers, unblockedUser } from '../../shared/privacy/user-block.js';
 import { shareFriendWhere } from '../posts/post-sharing.js';
-import { canReceiveRequestWhere, messengerConversationWhere, messengerSendWhere, restoreArchivedChats, visibleMessages, withUnrestrictedPresence } from './messenger-contact.js';
+import { canReceiveRequestWhere, messengerConversationWhere, messengerSendWhere, restoreArchivedChats, unblockedMessengerWhere, visibleMessages, withUnrestrictedPresence } from './messenger-contact.js';
 
 export const messengerTypeDefs = /* GraphQL */ `
   type MessengerPreferences {
@@ -31,7 +32,7 @@ export const messengerTypeDefs = /* GraphQL */ `
   type DirectHistory {
     peer: MessengerPerson!, nodes: [DirectMessage!]!, before: ID
     presence: MessengerPresence!, muted: Boolean!, canSend: Boolean!, blockedByViewer: Boolean!
-    archived: Boolean!, restricted: Boolean!, canRequest: Boolean!, pendingRequest: Boolean!
+    archived: Boolean!, restricted: Boolean!, canRequest: Boolean!, pendingRequest: Boolean!, incomingRequest: Boolean!
   }
   enum DirectInboxFolder { INBOX ARCHIVED }
   input DirectMediaInput { provider: String!, id: ID!, url: String, title: String }
@@ -305,7 +306,8 @@ export const messengerResolvers = {
       const cursor = args.before ? await db.postShareMessage.findFirst({ where: { id: args.before, ...pair }, select: { id: true, createdAt: true } }) : null;
       if (args.before && !cursor) throw new Error('Message history changed. Reopen this chat.');
       const search = args.search?.trim().slice(0, 100);
-      const [rows, prefs, own, contacts] = await Promise.all([
+      const other = unblockedMessengerWhere(id);
+      const [rows, prefs, own, contacts, requests] = await Promise.all([
         db.postShareMessage.findMany({
           where: { AND: [pair, ...(cursor ? [position(cursor, 'older')] : []), ...(search ? [{ note: { contains: search, mode: 'insensitive' as const }, removedAt: null }] : [])] },
           select: messageFields, orderBy: order, take: 41,
@@ -319,26 +321,24 @@ export const messengerResolvers = {
           where: { id: peer.id, ...messengerConversationWhere(id) },
           select: { chatPreferences: { where: { peerId: id, restricted: true }, select: { restricted: true } } },
         }),
+        cursor ? [] : db.directMessageRequest.findMany({
+          where: { OR: [
+            { senderId: id, recipientId: peer.id, recipient: other },
+            { senderId: peer.id, recipientId: id, sender: other },
+          ] },
+          select: { senderId: true, status: true },
+        }),
       ]);
       const canSend = Boolean(contacts && !prefs?.restricted);
-      let canRequest = false;
-      let pendingRequest = false;
-      if (!contacts && !prefs?.restricted && !prefs?.blocksMessages && !cursor) {
-        const [requests, receiver] = await Promise.all([
-          db.directMessageRequest.findMany({
-            where: { OR: [{ senderId: id, recipientId: peer.id }, { senderId: peer.id, recipientId: id }] },
-            select: { senderId: true, status: true },
-          }),
-          db.user.count({ where: { id: peer.id, ...canReceiveRequestWhere(id) } }),
-        ]);
-        pendingRequest = requests.some(({ senderId, status }) => senderId === id && status === 'PENDING');
-        canRequest = receiver > 0 && !requests.some(({ senderId, status }) =>
-          senderId === id ? status === 'DECLINED' : status === 'PENDING');
-      }
+      const outgoing = requests.find(({ senderId }) => senderId === id);
+      const incomingRequest = requests.some(({ senderId, status }) => senderId === peer.id && status === 'PENDING');
+      const pendingRequest = !contacts && !prefs?.restricted && outgoing?.status === 'PENDING';
+      const canRequest = !cursor && !contacts && !prefs?.restricted && !prefs?.blocksMessages && !incomingRequest &&
+        outgoing?.status !== 'DECLINED' && Boolean(await db.user.count({ where: { id: peer.id, ...canReceiveRequestWhere(id) } }));
       return {
         peer, nodes: rows.slice(0, 40).map((row) => serialize(row, id)), before: rows.length > 40 ? rows[39].id : null,
         muted: prefs?.muted ?? false, canSend, blockedByViewer: prefs?.blocksMessages ?? false,
-        archived: prefs?.archived ?? false, restricted: prefs?.restricted ?? false, canRequest, pendingRequest,
+        archived: prefs?.archived ?? false, restricted: prefs?.restricted ?? false, canRequest, pendingRequest, incomingRequest,
         presence: presence(peer, own?.activeStatus !== false && canSend && !contacts?.chatPreferences.length),
       };
     },
@@ -365,6 +365,7 @@ export const messengerResolvers = {
       if (input.media && input.photo) throw new Error('Choose one attachment for your message.');
       const media = input.media ? directMediaAttachment(input.media) : undefined;
       const attachment = photoAttachment(input.photo);
+      const saveStartedAt = performance.now();
       const result = await context.prisma.$transaction(async (db) => {
         await lockRelationshipUsers(db, id, input.peerId);
         const peer = input.peerId !== id && await db.user.findFirst({
@@ -396,13 +397,15 @@ export const messengerResolvers = {
         const existing = await db.postShareMessage.findUniqueOrThrow({ where: byRequest, select: messageFields });
         if (hiddenFor(existing, id)) throw new Error('This message is no longer in your chat.');
         return { row: existing, peer, created: false };
-      });
+      }).finally(() => recordMessengerTiming('messageSave', performance.now() - saveStartedAt));
       const message = serialize(result.row, id);
       if (result.created) {
+        const dispatchStartedAt = performance.now();
         const { id: peerId, name: peerName, image: peerImage, chatPreferences } = result.peer;
         notifyDirectChange(id, peerId, 'new', Boolean(chatPreferences[0]?.muted || chatPreferences[0]?.restricted), {
           row: result.row, sender: { id, name, image }, recipient: { id: peerId, name: peerName, image: peerImage },
         });
+        recordMessengerTiming('socketDispatch', performance.now() - dispatchStartedAt);
       }
       return message;
     },
@@ -412,7 +415,10 @@ export const messengerResolvers = {
         await requirePeer(db, id, args.peerId);
         if (await db.directChatPreference.count({ where: { userId: id, peerId: args.peerId, restricted: true } })) return null;
         const pair = visibleMessages(id, args.peerId);
-        const boundary = await db.postShareMessage.findFirst({ where: { id: args.through, ...pair }, select: { id: true, createdAt: true } });
+        const boundary = await db.postShareMessage.findFirst({
+          where: { id: args.through, ...pair },
+          select: { id: true, createdAt: true, senderId: true, deliveredAt: true },
+        });
         if (!boundary) return null;
         const where = { senderId: args.peerId, recipientId: id, hiddenFromRecipient: false, ...position(boundary, 'through') };
         const now = new Date();
@@ -428,8 +434,12 @@ export const messengerResolvers = {
           throughId: boundary.id, throughAt: boundary.createdAt.toISOString(),
           acknowledgedAt: now.toISOString(), read: read.count > 0,
         } : null;
-        return { receipt, refreshInbox: read.count + cleared.count > 0 };
+        // Sample the newest message covered by this acknowledgement.
+        const deliveryMs = delivered.count && boundary.senderId === args.peerId && !boundary.deliveredAt
+          ? Math.max(0, now.getTime() - boundary.createdAt.getTime()) : undefined;
+        return { receipt, deliveryMs, refreshInbox: read.count + cleared.count > 0 };
       });
+      if (result?.deliveryMs !== undefined) recordMessengerTiming('deliveryReceipt', result.deliveryMs);
       if (result?.receipt) {
         emitToUser(args.peerId, 'messenger:changed', { peerId: id, kind: 'receipt', receipt: result.receipt });
       }
@@ -508,8 +518,8 @@ export const messengerResolvers = {
           await db.directChatPreference.updateMany({ where: { userId: id, peerId, blocksMessages: true }, data: { blocksMessages: false } });
         }
       });
+      invalidateMessengerTyping(id, peerId);
       for (const [userId, otherId] of [[id, peerId], [peerId, id]]) {
-        emitToUser(userId, 'messenger:typing', { peerId: otherId, typing: false });
         emitToUser(userId, 'messenger:changed', { peerId: otherId, kind: 'update' });
         emitToUser(userId, 'messenger:requests', { peerId: otherId });
       }
@@ -527,9 +537,9 @@ export const messengerResolvers = {
       });
       emitToUser(id, 'messenger:changed', { peerId, kind: 'chat-preference' });
       if (typeof patch.restricted === 'boolean') {
+        invalidateMessengerTyping(id, peerId);
         if (patch.restricted) for (const [viewer, peer] of [[id, peerId], [peerId, id]]) {
           emitToUser(viewer, 'messenger:presence', { peerId: peer, online: false, lastActiveAt: null });
-          emitToUser(viewer, 'messenger:typing', { peerId: peer, typing: false });
         }
         else await Promise.allSettled([publishMessengerPresence(id), publishMessengerPresence(peerId)]);
       }

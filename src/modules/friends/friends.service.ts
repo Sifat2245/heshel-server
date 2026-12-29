@@ -1,4 +1,4 @@
-import { emitToUser } from '../../realtime/socket.js';
+import { emitToUser, invalidateMessengerTyping } from '../../realtime/socket.js';
 import { blockBetween, lockRelationshipUsers } from '../../shared/privacy/user-block.js';
 import { visibleAccount } from '../../shared/privacy/account-visibility.js';
 import { NotFoundError } from '../../shared/errors/app-error.js';
@@ -703,6 +703,7 @@ export class FriendsService {
       }),
     ]);
 
+    invalidateMessengerTyping(currentUserId, targetUserId);
     return { success: true, message: 'Friend removed' };
   }
 
@@ -732,6 +733,7 @@ export class FriendsService {
       await tx.follow.deleteMany({ where: followsBetween(blockerId, blockedId) });
     });
 
+    invalidateMessengerTyping(blockerId, blockedId);
     emitToUser(blockerId, 'messenger:privacy-changed', { peerId: blockedId });
     emitToUser(blockedId, 'messenger:privacy-changed', { peerId: blockerId });
     return { success: true, message: 'User blocked' };
@@ -748,6 +750,7 @@ export class FriendsService {
       if (count) await tx.follow.deleteMany({ where: followsBetween(blockerId, blockedId) });
     });
 
+    invalidateMessengerTyping(blockerId, blockedId);
     return { success: true, message: 'User unblocked' };
   }
 

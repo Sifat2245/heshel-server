@@ -7,6 +7,7 @@ import auth from '../../lib/auth.js';
 import tokenUtils from '../../shared/utils/token.js';
 import { fromNodeHeaders } from 'better-auth/node';
 import { validateNewPassword, lockActiveAccount, revokePendingSignIns } from '../../lib/auth-security.js';
+import { isSharedDemoAccount, requirePersonalAccount } from '../../lib/shared-demo-account.js';
 import { disconnectAuthSessions, disconnectUserSessions } from '../../realtime/socket.js';
 import { AppError, ConflictError, UnauthorizedError, ValidationError, ForbiddenError, NotFoundError } from '../../shared/errors/app-error.js';
 import type { Request, Response } from 'express';
@@ -129,7 +130,9 @@ const forgotPassword = async (email: string) => {
     throw new ValidationError('Enter a valid email address.');
   }
   const normalizedEmail = email.trim().toLowerCase();
-  await auth.api.requestPasswordResetEmailOTP({ body: { email: normalizedEmail } });
+  if (!isSharedDemoAccount(normalizedEmail)) {
+    await auth.api.requestPasswordResetEmailOTP({ body: { email: normalizedEmail } });
+  }
   return {
     success: true,
     message: 'If an account exists with this email, a 6-digit reset code will be sent.',
@@ -139,6 +142,7 @@ const forgotPassword = async (email: string) => {
 
 const resetPassword = async (data: ResetPasswordInput) => {
   const { email, otp, password } = data;
+  requirePersonalAccount(email);
   if (typeof email !== 'string' || typeof otp !== 'string' || !/^\d{6}$/.test(otp.trim())) {
     throw new ValidationError('Enter your email and the 6-digit reset code.');
   }
@@ -328,6 +332,7 @@ const changePassword = async (
   res: Response,
   data: { currentPassword?: string; newPassword?: string },
 ) => {
+  requirePersonalAccount(req.user!.email);
   const { currentPassword, newPassword } = data;
   if (typeof currentPassword !== 'string' || !currentPassword) {
     throw new ValidationError('Enter your current password.');
@@ -444,7 +449,8 @@ const deactivateAccount = async (
   }
 
   await prisma.$transaction(async (tx) => {
-    await lockActiveAccount(tx, userId);
+    const account = await lockActiveAccount(tx, userId);
+    requirePersonalAccount(account.email);
     await verifyUserPassword(userId, data.password, tx);
     await tx.user.update({
       where: { id: userId },
@@ -462,6 +468,7 @@ const deactivateAccount = async (
 const deleteAccount = async (userId: string, data: { password?: string }, res: Response) => {
   await prisma.$transaction(async (tx) => {
     const account = await lockActiveAccount(tx, userId);
+    requirePersonalAccount(account.email);
     await verifyUserPassword(userId, data.password, tx);
     const group = await tx.group.findFirst({
       where: ownedGroupsFilter(userId),
@@ -571,8 +578,8 @@ const updateTwoFactorMethods = async (
 ) => {
   await verifyUserPassword(userId, password);
   await prisma.$transaction(async (tx) => {
-    // Lock the account while updating the two methods and their shared status.
-    await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`;
+    const account = await lockActiveAccount(tx, userId);
+    requirePersonalAccount(account.email);
     const user = await tx.user.findUniqueOrThrow({
       where: { id: userId },
       select: { emailOtpEnabled: true, emailVerified: true },

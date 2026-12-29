@@ -3,6 +3,7 @@ import type { BetterAuthPlugin } from 'better-auth';
 import type { Prisma } from '../generated/prisma/client.js';
 import { UnauthorizedError, ValidationError } from '../shared/errors/app-error.js';
 import prisma from './prisma.js';
+import { isSharedDemoAccount, sharedDemoAccessMessage } from './shared-demo-account.js';
 
 export const minimumPasswordLength = 15;
 export const maximumPasswordLength = 128;
@@ -37,11 +38,63 @@ const loginPaths = new Set([
   '/sign-in/email', '/two-factor/verify-otp', '/two-factor/verify-totp',
   '/two-factor/verify-backup-code', '/passkey/verify-authentication',
 ]);
+const personalAccountPaths = new Set([
+  '/change-password', '/change-email', '/delete-user', '/delete-user/callback',
+  '/email-otp/request-email-change', '/email-otp/change-email',
+  '/link-social', '/unlink-account',
+  '/list-sessions', '/revoke-session', '/revoke-sessions', '/revoke-other-sessions',
+  '/two-factor/enable', '/two-factor/disable',
+  '/two-factor/get-totp-uri', '/two-factor/generate-backup-codes',
+  '/passkey/generate-register-options', '/passkey/verify-registration',
+  '/passkey/list-user-passkeys', '/passkey/update-passkey', '/passkey/delete-passkey',
+]);
+const passwordResetEmailPaths = new Set([
+  '/request-password-reset', '/email-otp/request-password-reset',
+  '/forget-password/email-otp', '/email-otp/reset-password',
+]);
 
 export const accountSecurity: BetterAuthPlugin = {
   id: 'heshel-account-security',
   hooks: {
     before: [
+      {
+        matcher: ({ path }) => Boolean(path && personalAccountPaths.has(path)),
+        handler: createAuthMiddleware(async (ctx) => {
+          // Resolve through the session endpoint so Better Auth applies bearer and cookie handling.
+          const { auth } = await import('./auth.js');
+          const session = await auth.api.getSession({
+            headers: ctx.headers ?? ctx.request?.headers,
+            query: { disableCookieCache: true, disableRefresh: true },
+          });
+          if (isSharedDemoAccount(session?.user.email)) {
+            throw new APIError('FORBIDDEN', { message: sharedDemoAccessMessage });
+          }
+        }),
+      },
+      {
+        matcher: ({ path }) => Boolean(path && (
+          passwordResetEmailPaths.has(path) || path === '/reset-password' || path === '/email-otp/send-verification-otp'
+        )),
+        handler: createAuthMiddleware(async (ctx) => {
+          const body = ctx.body as { type?: unknown; email?: unknown; token?: unknown } | undefined;
+          const query = ctx.query as { token?: unknown } | undefined;
+          if (ctx.path === '/email-otp/send-verification-otp' && body?.type !== 'forget-password') return;
+          let email = body?.email;
+          if (ctx.path === '/reset-password') {
+            const token = body?.token ?? query?.token;
+            const verification = typeof token === 'string'
+              ? await ctx.context.internalAdapter.findVerificationValue(`reset-password:${token}`)
+              : null;
+            if (verification) {
+              const user = await ctx.context.internalAdapter.findUserById(verification.value);
+              email = user?.email;
+            }
+          }
+          if (isSharedDemoAccount(email)) {
+            throw new APIError('FORBIDDEN', { message: sharedDemoAccessMessage });
+          }
+        }),
+      },
       {
         matcher: ({ path }) => Boolean(path && otpPaths.has(path)),
         handler: createAuthMiddleware(async (ctx) => {

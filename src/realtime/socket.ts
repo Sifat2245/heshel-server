@@ -4,6 +4,7 @@ import { env } from '../config/env.js';
 import { allowedOrigins, isOriginAllowed } from '../config/cors.js';
 import prisma from '../lib/prisma.js';
 import { messengerConversationWhere, withUnrestrictedPresence } from '../modules/messenger/messenger-contact.js';
+import { recordMessengerTiming } from './messenger-metrics.js';
 import {
   resolveUserFromHeaders,
   type AuthenticatedUser,
@@ -15,6 +16,13 @@ export interface AuthenticatedSocket extends Socket {
 
 let ioInstance: SocketIOServer | null = null;
 const onlineSocketsByUser = new Map<string, Set<string>>();
+const typingInvalidators = new Map<string, (peerId: string) => void>();
+const typingPermissionTtlMs = 8_000;
+
+export function invalidateMessengerTyping(userId: string, peerId: string) {
+  for (const socketId of onlineSocketsByUser.get(userId) ?? []) typingInvalidators.get(socketId)?.(peerId);
+  for (const socketId of onlineSocketsByUser.get(peerId) ?? []) typingInvalidators.get(socketId)?.(userId);
+}
 
 function getSocketCorsOrigins(): string[] {
   const configured = env.SOCKET_CORS_ORIGIN.split(',')
@@ -127,11 +135,21 @@ export function initSocketServer(httpServer: HttpServer): SocketIOServer {
     let typingVersion = 0;
     let requestedTypingPeer: string | undefined;
     let activeTypingPeer: string | undefined;
+    let typingPermission: { peerId: string; expiresAt: number; allowed: Promise<boolean> } | undefined;
 
     const stopTyping = () => {
       if (activeTypingPeer) emitToUser(activeTypingPeer, 'messenger:typing', { peerId: user.id, typing: false });
       activeTypingPeer = undefined;
     };
+
+    typingInvalidators.set(socket.id, (peerId) => {
+      if (typingPermission?.peerId === peerId) typingPermission = undefined;
+      if (requestedTypingPeer === peerId) {
+        requestedTypingPeer = undefined;
+        typingVersion++;
+      }
+      if (activeTypingPeer === peerId) stopTyping();
+    });
 
     socket.on('messenger:typing', async (payload: { peerId?: string; typing?: boolean }) => {
       const peerId = payload?.peerId;
@@ -154,22 +172,36 @@ export function initSocketServer(httpServer: HttpServer): SocketIOServer {
       if (activeTypingPeer && activeTypingPeer !== peerId) stopTyping();
 
       try {
-        const peer = await prisma.user.findFirst({
-          where: { ...withUnrestrictedPresence(user.id, messengerConversationWhere(user.id)), id: peerId }, select: { id: true },
+        if (typingPermission?.peerId !== peerId || now >= typingPermission.expiresAt) {
+          const startedAt = performance.now();
+          typingPermission = {
+            peerId,
+            expiresAt: now + typingPermissionTtlMs,
+            allowed: prisma.user.findFirst({
+              where: { ...withUnrestrictedPresence(user.id, messengerConversationWhere(user.id)), id: peerId },
+              select: { id: true },
+            }).then(Boolean).finally(() => recordMessengerTiming('typingPermissionCheck', performance.now() - startedAt)),
+          };
+        }
+        const permission = typingPermission;
+        const allowed = await permission.allowed.catch(() => {
+          if (typingPermission === permission) typingPermission = undefined;
+          return false;
         });
         if (version !== typingVersion || !socket.connected) return;
-        if (!peer) {
+        if (!allowed) {
           stopTyping();
           return;
         }
-        activeTypingPeer = peer.id;
-        emitToUser(peer.id, 'messenger:typing', { peerId: user.id, typing: true });
+        activeTypingPeer = peerId;
+        io.to(`user:${peerId}`).volatile.emit('messenger:typing', { peerId: user.id, typing: true });
       } catch {
         // Typing is ephemeral. Durable delivery does not depend on it.
       }
     });
 
     socket.on('disconnect', () => {
+      typingInvalidators.delete(socket.id);
       stopTyping();
       const sockets = onlineSocketsByUser.get(user.id);
       if (sockets) {

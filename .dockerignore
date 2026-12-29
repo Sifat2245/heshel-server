@@ -1,0 +1,6 @@
+.git
+.vercel
+.env*
+dist
+node_modules
+src/generated/prisma

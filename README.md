@@ -34,6 +34,22 @@ npm run dev
 
 Use `npm run build` for TypeScript compilation. Review existing migration history before changing a populated database. Production schema changes require reviewed versioned migrations and a restore plan; do not use development `db push` as a production migration process.
 
+## Production Messenger
+
+Deploy this backend to one long-running Node service using the included Dockerfile or the commands below. The service handles REST, GraphQL and `/socket.io` on the same port. Keep these on the same backend instance because Socket.IO rooms, typing and active status currently live in process memory. The Vercel function in `api/index.ts` serves HTTP and the client uses GraphQL polling when connected to that deployment.
+
+| Setting | Value |
+| --- | --- |
+| Install and build | `npm ci && npm run build` |
+| Start | `npm run start:prod` |
+| Health check | `GET /health` returns `"realtime": true` when Socket.IO is attached |
+| Environment | Set `NODE_ENV=production`, `SOCKET_ENABLED=true` and the existing database, authentication and service variables from `.env.example` |
+| Domains | Set `BETTER_AUTH_URL` to the public HTTPS backend origin and `CLIENT_URL` to the public HTTPS frontend origin. Prefer domains on the same site, such as `api.example.com` and `app.example.com`, for browser session cookies. |
+| Proxy | Forward WebSocket upgrades and keep the connection open beyond the configured Socket.IO ping interval plus timeout |
+| Frontend build | Set `VITE_API_URL` to that HTTPS backend origin. Remove stale `VITE_SOCKET_URL` and `VITE_SOCKET_ENABLED=false` overrides before rebuilding. |
+
+Use the same PostgreSQL database as the existing backend and verify its migration status before switching traffic. Keep the existing Vercel trash cleanup schedule if that deployment stays online. When retiring it, schedule `GET /api/cron/purge-trash` on the new host daily with the existing `CRON_SECRET` as a bearer token.
+
 ## Documentation validation
 
 ```sh

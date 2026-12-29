@@ -13,7 +13,7 @@ export const messageRequestTypeDefs = /* GraphQL */ `
   extend type Query {
     directMessageRequests(offset: Int, search: String): DirectMessageRequestPage!
     directMessageRequestCount: Int!
-    pendingDirectMessages(peerId: ID!, before: Int): PendingDirectMessagePage!
+    pendingDirectMessages(peerId: ID!, before: Int, search: String): PendingDirectMessagePage!
     restrictedMessengerAccounts(offset: Int): MessengerAccountPage!
   }
   type MessengerAccountPage { nodes: [MessengerPerson!]!, nextOffset: Int }
@@ -53,7 +53,7 @@ export const messageRequestResolvers = {
       const { id } = requireViewerAccount(context);
       return context.prisma.directMessageRequest.count({ where: incomingRequests(id) });
     },
-    pendingDirectMessages: async (_: unknown, { peerId, before }: { peerId: string; before?: number }, context: GraphQLContext) => {
+    pendingDirectMessages: async (_: unknown, { peerId, before, search }: { peerId: string; before?: number; search?: string }, context: GraphQLContext) => {
       const { id } = requireViewerAccount(context);
       const db = context.prisma;
       const other = unblockedMessengerWhere(id);
@@ -65,12 +65,14 @@ export const messageRequestResolvers = {
         select: { senderId: true, recipientId: true, note: true, createdAt: true },
       });
       if (!request) return { nodes: [], before: null };
+      const keyword = search?.trim().slice(0, 100);
       const rows = await db.directMessageRequestMessage.findMany({
         where: { senderId: request.senderId, recipientId: request.recipientId, ...(before != null ? { id: { lt: before } } : {}),
+          ...(keyword ? { note: { contains: keyword, mode: 'insensitive' } } : {}),
           request: { status: 'PENDING' } },
         orderBy: { id: 'desc' }, take: pageSize + 1, select: { id: true, requestKey: true, note: true, createdAt: true },
       });
-      if (!rows.length && before == null) {
+      if (!rows.length && before == null && (!keyword || request.note.toLowerCase().includes(keyword.toLowerCase()))) {
         // Requests created by the original composer kept their first message on the request.
         return { nodes: [{ id: 0, note: request.note, createdAt: request.createdAt.toISOString() }], before: null };
       }
