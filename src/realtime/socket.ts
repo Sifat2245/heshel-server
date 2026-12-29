@@ -5,6 +5,7 @@ import { allowedOrigins, isOriginAllowed } from '../config/cors.js';
 import prisma from '../lib/prisma.js';
 import { messengerConversationWhere, withUnrestrictedPresence } from '../modules/messenger/messenger-contact.js';
 import { recordMessengerTiming } from './messenger-metrics.js';
+import { registerAudioCallSocket } from '../modules/messenger/audio-call.socket.js';
 import {
   resolveUserFromHeaders,
   type AuthenticatedUser,
@@ -40,6 +41,10 @@ export function initSocketServer(httpServer: HttpServer): SocketIOServer {
     path: env.SOCKET_PATH,
     pingInterval: env.SOCKET_PING_INTERVAL,
     pingTimeout: env.SOCKET_PING_TIMEOUT,
+    allowRequest: (request, accept) => {
+      const allowed = isOriginAllowed(request.headers.origin, origins);
+      accept(allowed ? null : 'Socket origin is not allowed.', allowed);
+    },
     cors: {
       origin: (origin, callback) => {
         if (isOriginAllowed(origin, origins)) {
@@ -86,6 +91,7 @@ export function initSocketServer(httpServer: HttpServer): SocketIOServer {
 
     // Join personal user channel for real-time notifications & direct updates
     socket.join(`user:${user.id}`);
+    registerAudioCallSocket(io, socket, user.id, socket.data.authSessionId);
 
     // Track online presence per user
     let userSockets = onlineSocketsByUser.get(user.id);

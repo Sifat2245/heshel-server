@@ -1,0 +1,39 @@
+enum AudioCallStatus {
+  RINGING
+  CONNECTING
+  ACTIVE
+  ENDED
+}
+
+enum AudioCallOutcome {
+  COMPLETED
+  MISSED
+  DECLINED
+  CANCELED
+  FAILED
+}
+
+model AudioCall {
+  id             String            @id @default(cuid())
+  requestId      String
+  callerId       String
+  caller         User              @relation("AudioCallsPlaced", fields: [callerId], references: [id], onDelete: Cascade)
+  recipientId    String
+  recipient      User              @relation("AudioCallsReceived", fields: [recipientId], references: [id], onDelete: Cascade)
+  callerDevice   String
+  recipientDevice String?
+  silenced       Boolean           @default(false)
+  status         AudioCallStatus   @default(RINGING)
+  outcome        AudioCallOutcome?
+  createdAt      DateTime          @default(now())
+  connectedAt    DateTime?
+  endedAt        DateTime?
+  expiresAt      DateTime
+  hiddenFromCaller    Boolean       @default(false)
+  hiddenFromRecipient Boolean      @default(false)
+
+  @@unique([callerId, requestId])
+  @@index([callerId, recipientId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([recipientId, status])
+  @@index([status, expiresAt])
+}

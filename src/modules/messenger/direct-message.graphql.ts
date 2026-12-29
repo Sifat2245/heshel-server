@@ -3,6 +3,7 @@ import type { GraphQLContext } from '../../graphql/graphql.types.js';
 import { requireViewerAccount } from '../../graphql/viewer-account.js';
 import { emitToUser, invalidateMessengerTyping, isUserOnline, publishMessengerPresence } from '../../realtime/socket.js';
 import { recordMessengerTiming } from '../../realtime/messenger-metrics.js';
+import { endCallsBetween } from './audio-call.service.js';
 import { visibleAccount } from '../../shared/privacy/account-visibility.js';
 import { lockRelationshipUsers, unblockedUser } from '../../shared/privacy/user-block.js';
 import { shareFriendWhere } from '../posts/post-sharing.js';
@@ -497,6 +498,14 @@ export const messengerResolvers = {
         await db.postShareMessage.updateMany({
           where: { senderId: peerId, recipientId: id, hiddenFromRecipient: false }, data: { hiddenFromRecipient: true },
         });
+        await db.audioCall.updateMany({
+          where: { callerId: id, recipientId: peerId, status: 'ENDED', hiddenFromCaller: false },
+          data: { hiddenFromCaller: true },
+        });
+        await db.audioCall.updateMany({
+          where: { callerId: peerId, recipientId: id, status: 'ENDED', hiddenFromRecipient: false },
+          data: { hiddenFromRecipient: true },
+        });
         await db.directChatPreference.updateMany({
           where: { userId: id, peerId, OR: [{ unread: true }, { archived: true }] }, data: { unread: false, archived: false },
         });
@@ -518,6 +527,7 @@ export const messengerResolvers = {
           await db.directChatPreference.updateMany({ where: { userId: id, peerId, blocksMessages: true }, data: { blocksMessages: false } });
         }
       });
+      if (blocked) await endCallsBetween(id, peerId).catch(() => {});
       invalidateMessengerTyping(id, peerId);
       for (const [userId, otherId] of [[id, peerId], [peerId, id]]) {
         emitToUser(userId, 'messenger:changed', { peerId: otherId, kind: 'update' });
@@ -538,6 +548,7 @@ export const messengerResolvers = {
       emitToUser(id, 'messenger:changed', { peerId, kind: 'chat-preference' });
       if (typeof patch.restricted === 'boolean') {
         invalidateMessengerTyping(id, peerId);
+        if (patch.restricted) await endCallsBetween(id, peerId).catch(() => {});
         if (patch.restricted) for (const [viewer, peer] of [[id, peerId], [peerId, id]]) {
           emitToUser(viewer, 'messenger:presence', { peerId: peer, online: false, lastActiveAt: null });
         }

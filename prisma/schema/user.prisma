@@ -29,6 +29,8 @@ model User {
   directMessageReactions DirectMessageReaction[]
   sentDirectMessageRequests DirectMessageRequest[] @relation("SentDirectMessageRequests")
   receivedDirectMessageRequests DirectMessageRequest[] @relation("ReceivedDirectMessageRequests")
+  audioCallsPlaced AudioCall[] @relation("AudioCallsPlaced")
+  audioCallsReceived AudioCall[] @relation("AudioCallsReceived")
   chatPreferences DirectChatPreference[] @relation("ChatPreferenceOwner")
   peerChatPreferences DirectChatPreference[] @relation("ChatPreferencePeer")
   posts         Post[]

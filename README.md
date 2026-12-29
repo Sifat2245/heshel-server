@@ -50,6 +50,14 @@ Deploy this backend to one long-running Node service using the included Dockerfi
 
 Use the same PostgreSQL database as the existing backend and verify its migration status before switching traffic. Keep the existing Vercel trash cleanup schedule if that deployment stays online. When retiring it, schedule `GET /api/cron/purge-trash` on the new host daily with the existing `CRON_SECRET` as a bearer token.
 
+### Audio calls
+
+Apply `27_audio_calls` with `npx prisma migrate deploy` before switching traffic to this build. Enable audio calls on the persistent Socket.IO service and run the frontend over HTTPS for microphone access.
+
+Configure a TURN relay with shared-secret authentication, such as coturn. Set `CALL_TURN_URLS` to its comma-separated WebRTC relay URLs and `CALL_TURN_SECRET` to the relay’s shared secret. The backend issues temporary TURN credentials to the two call participants. `CALL_STUN_URLS` is optional. Production audio calling stays disabled until the TURN settings are present. `CALLS_ENABLED=false` also disables new calls. Local development can use direct connections on the same machine without a TURN service.
+
+Incoming calls ring while Heshel is open. The server stores call timestamps and outcomes in PostgreSQL, and Socket.IO exchanges call control and connection information. WebRTC carries the audio between browsers or through the TURN relay.
+
 ## Documentation validation
 
 ```sh

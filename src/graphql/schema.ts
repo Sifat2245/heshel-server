@@ -27,6 +27,7 @@ import { postShareTypeDefs, postShareResolvers } from '../modules/messenger/post
 
 import { messengerResolvers, messengerTypeDefs } from '../modules/messenger/direct-message.graphql.js';
 import { messageRequestResolvers, messageRequestTypeDefs } from '../modules/messenger/message-request.graphql.js';
+import { audioCallResolvers, audioCallTypeDefs } from '../modules/messenger/audio-call.graphql.js';
 
 export const schema = createSchema({
   typeDefs: [
@@ -36,6 +37,7 @@ export const schema = createSchema({
     postShareTypeDefs,
     messengerTypeDefs,
     messageRequestTypeDefs,
+    audioCallTypeDefs,
     postDraftTypeDefs,
     friendsTypeDefs,
     groupTypeDefs,
@@ -53,6 +55,7 @@ export const schema = createSchema({
     postShareResolvers,
     messengerResolvers,
     messageRequestResolvers,
+    audioCallResolvers,
     postDraftResolvers,
     friendsResolvers,
     groupResolvers,

@@ -1,4 +1,5 @@
 import { emitToUser, invalidateMessengerTyping } from '../../realtime/socket.js';
+import { endCallsBetween } from '../messenger/audio-call.service.js';
 import { blockBetween, lockRelationshipUsers } from '../../shared/privacy/user-block.js';
 import { visibleAccount } from '../../shared/privacy/account-visibility.js';
 import { NotFoundError } from '../../shared/errors/app-error.js';
@@ -733,6 +734,7 @@ export class FriendsService {
       await tx.follow.deleteMany({ where: followsBetween(blockerId, blockedId) });
     });
 
+    await endCallsBetween(blockerId, blockedId).catch(() => {});
     invalidateMessengerTyping(blockerId, blockedId);
     emitToUser(blockerId, 'messenger:privacy-changed', { peerId: blockedId });
     emitToUser(blockedId, 'messenger:privacy-changed', { peerId: blockerId });
